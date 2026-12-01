@@ -230,7 +230,7 @@ lamix cli
 lamix cli "帮我查一下今天天气"
 ```
 
-首次运行会进入配置向导，引导填写 LLM API Key 和飞书凭证。
+首次运行 `lamix cli`（或模型尚未配置时）会自动进入配置向导，引导填写 LLM API Key、Base URL、模型名称和可选的飞书凭证。已有模型配置时不会重复引导。配置完成后，若提示 daemon 未运行，请执行 `lamix gateway start`，再运行 `lamix cli`。
 
 **CLI 交互技巧**：
 - 输入 `/` 触发命令补全（Tab/上下键选择）

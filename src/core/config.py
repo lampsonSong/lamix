@@ -449,10 +449,10 @@ def save_config(config: dict[str, Any]) -> None:
     logger.info("Config saved to %s", CONFIG_PATH)
 
 
-def setup_interactive() -> dict[str, Any]:
+def setup_interactive(title: str = "Lamix 配置向导") -> dict[str, Any]:
     """交互式引导用户填写 LLM 配置。"""
     print("=" * 60)
-    print(_bold("Lamix 配置向导"))
+    print(_bold(title))
     print("=" * 60)
 
     config = load_config()
@@ -604,7 +604,6 @@ def update_config_path(config: dict[str, Any], key: str, path: str) -> None:
         logger.warning("Failed to write config path %s: %s", key, e)
 
 
-# Legacy stub for run_setup_wizard (used by CLI but functionality moved elsewhere)
 def run_setup_wizard(title: str = "配置向导") -> dict:
-    """Legacy stub - setup wizard functionality moved to CLI."""
-    return load_config()
+    """运行交互式配置向导并保存模型和可选 IM 通道配置。"""
+    return setup_interactive(title=title)
