@@ -12,7 +12,7 @@ class TestPlaintextSecretGuard:
         '"password": "sk-xxxxxxx"',
         '"passwd":"P@ssw0rd2024"',
         'password = "Ab12@xyz"',
-        "- 密码: La@0355061",
+        "- 密码: Fk9@qwErTy21",
         "password: SuperSecret99",
         "PWD：abc123456",
     ]

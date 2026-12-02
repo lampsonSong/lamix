@@ -257,3 +257,142 @@ class TestCardSentMark:
             assert feishu_client.card_recently_sent() is False
         finally:
             feishu_client._last_card_sent_ts = old
+
+
+class TestWsRunnerRetry:
+    """WS 线程静默死亡修复（2026-12-01）：Client.start() 抛异常 → 指数退避重建，不再无声失联"""
+
+    @staticmethod
+    def _wait_until(pred, timeout: float = 3.0) -> bool:
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def _make(self, monkeypatch, *, fail_times: int, block_after: bool,
+              retry_base: float = 0.02, dead_threshold: float = 0.1):
+        """构造 adapter，lark.ws.Client 换成替身，退避/巡检常量缩到毫秒级"""
+        import asyncio
+        import threading
+        import lark_oapi as lark
+        import src.platforms.adapters.feishu as feishu_mod
+        from src.platforms.adapters.feishu import FeishuAdapter
+
+        class FakeWS:
+            """替身 lark.ws.Client：前 fail_times 次 start() 抛异常，之后阻塞在 release 上"""
+
+            release = threading.Event()
+            total_calls = 0
+            created = []
+
+            def __init__(self, *a, **kw):
+                self.calls = 0
+                self._conn = None
+                type(self).created.append(self)
+
+            def start(self):
+                self.calls += 1
+                type(self).total_calls += 1
+                t = type(self)
+                if t.total_calls <= t.fail_times:
+                    raise RuntimeError("1000040345: app_id or app_secret is invalid")
+                if t.block_after:
+                    # 消费后清掉，避免下一个实例立刻穿透
+                    if t.release.wait():
+                        t.release.clear()
+                    raise RuntimeError("Event loop stopped before Future completed.")
+
+        FakeWS.fail_times = fail_times
+        FakeWS.block_after = block_after
+        monkeypatch.setattr(lark.ws, "Client", FakeWS)
+        monkeypatch.setattr(feishu_mod, "_WS_RETRY_BASE", retry_base)
+        monkeypatch.setattr(feishu_mod, "_WS_RETRY_MAX", retry_base * 2)
+        monkeypatch.setattr(feishu_mod, "_WS_WATCH_INTERVAL", 0.02)
+        monkeypatch.setattr(feishu_mod, "_WS_DEAD_THRESHOLD", dead_threshold)
+        adapter = FeishuAdapter({"app_id": "id", "app_secret": "secret"})
+        return adapter, FakeWS, asyncio
+
+    def test_retries_then_stops_when_marked_stopped(self, monkeypatch, caplog):
+        """start() 一直抛异常 → 反复重建重试并打 ERROR；_stopped=True 后停止重试"""
+        import logging
+        caplog.set_level(logging.ERROR, logger="src.platforms.adapters.feishu")
+        adapter, FakeWS, _ = self._make(monkeypatch, fail_times=10**9, block_after=False)
+
+        adapter.start()
+        try:
+            assert self._wait_until(lambda: FakeWS.total_calls >= 3), "应有多次重试"
+            assert "WebSocket 线程异常退出" in caplog.text
+            assert "app_id or app_secret" in caplog.text
+            adapter._stopped = True
+            adapter._ws_thread.join(timeout=3)
+            assert not adapter._ws_thread.is_alive()
+            assert FakeWS.total_calls <= 4, "标记 stopped 后不应继续重建"
+        finally:
+            adapter._stopped = True
+            adapter._ws_retry_stop.set()
+
+    def test_recovers_after_transient_failure(self, monkeypatch):
+        """首次失败、重试成功（start() 阻塞运行）→ _ws_client 指向重建后的实例"""
+        adapter, FakeWS, _ = self._make(monkeypatch, fail_times=1, block_after=True)
+
+        adapter.start()
+        try:
+            assert self._wait_until(lambda: len(FakeWS.created) >= 2), "失败后应重建 client"
+            assert adapter._ws_client is FakeWS.created[1]
+            assert adapter._ws_thread.is_alive()
+        finally:
+            FakeWS.release.set()  # 让阻塞中的 start() 返回异常，走正常停止路径
+            adapter._stopped = True
+            adapter._ws_retry_stop.set()
+            adapter._ws_thread.join(timeout=3)
+
+    def test_shutdown_interrupts_backoff_wait(self, monkeypatch):
+        """退避等待中收到 shutdown → 线程立刻退出，不会等完整个退避时长"""
+        adapter, FakeWS, asyncio = self._make(
+            monkeypatch, fail_times=10**9, block_after=False, retry_base=10.0
+        )
+
+        adapter.start()
+        try:
+            assert self._wait_until(lambda: adapter._ws_in_backoff), "应进入退避等待"
+            asyncio.run(adapter.shutdown(timeout=3))
+            assert not adapter._ws_thread.is_alive()
+        finally:
+            adapter._stopped = True
+            adapter._ws_retry_stop.set()
+
+    def test_watchdog_forces_rebuild_when_no_conn(self, monkeypatch, caplog):
+        """线程活着但 _conn 长期为 None → 巡检停掉事件循环 → _ws_runner 重建 client"""
+        import logging
+        from src.platforms.adapters.feishu import FeishuAdapter
+        caplog.set_level(logging.ERROR, logger="src.platforms.adapters.feishu")
+        adapter, FakeWS, _ = self._make(monkeypatch, fail_times=0, block_after=True)
+
+        stop_calls = []
+
+        def fake_stop_loop():
+            stop_calls.append(1)
+            if len(stop_calls) == 1:
+                FakeWS.release.set()  # 模拟 loop.stop() 让阻塞的 start() 抛异常
+
+        monkeypatch.setattr(FeishuAdapter, "_stop_ws_loop", staticmethod(fake_stop_loop))
+
+        adapter.start()
+        try:
+            assert self._wait_until(lambda: len(FakeWS.created) >= 2), "巡检应触发重建"
+            assert "强制重建连接" in caplog.text
+            # 重建后的第二个实例阻塞运行，线程存活；fake 的后续 stop 不再 release，故不穿透
+            import time
+            time.sleep(0.15)
+            assert len(FakeWS.created) == 2
+            assert adapter._ws_client is FakeWS.created[1]
+            assert adapter._ws_thread.is_alive()
+        finally:
+            adapter._stopped = True
+            adapter._ws_retry_stop.set()
+            FakeWS.release.set()
+            adapter._ws_thread.join(timeout=3)
+            adapter._ws_watch_thread.join(timeout=3)

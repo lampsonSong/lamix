@@ -60,7 +60,11 @@ class TestChatExceptionClassification(unittest.TestCase):
         """超时 → LLMRetryableError"""
         from openai import APITimeoutError
         adapter = _make_adapter()
-        adapter.llm.client.chat.completions.create.side_effect = APITimeoutError("timeout")
+        # openai SDK 3.x 的 APITimeoutError 要求 httpx.Request（传 str 会在 _exceptions.py:49 炸 headers）
+        import httpx
+        adapter.llm.client.chat.completions.create.side_effect = APITimeoutError(
+            request=httpx.Request("POST", "https://example.invalid/chat/completions")
+        )
 
         with self.assertRaises(LLMRetryableError) as ctx:
             adapter.chat([{"role": "user", "content": "hi"}])

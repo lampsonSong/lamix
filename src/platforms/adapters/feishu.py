@@ -205,6 +205,17 @@ def _extract_card_text(obj) -> str | None:
     return "\n".join(parts)
 
 
+# WS 线程异常退出后的重建退避（指数增长，封顶 5 分钟）。
+# 背景：lark SDK 的 Client.start() 在首连失败（如凭证错误 → ClientException）时直接 raise
+# 结束线程且不重连；daemon 心跳照常，watchdog 看不出异常 → 飞书通道静默失联（2026-12-01）。
+_WS_RETRY_BASE = 5.0
+_WS_RETRY_MAX = 300.0
+# 连接活性巡检：SDK 内部 _reconnect 遇 ClientException 时任务静默结束，线程仍阻塞在
+# _select() 但 _conn 永远为 None；超过阈值仍无连接则停掉事件循环，交给 _ws_runner 重建。
+_WS_WATCH_INTERVAL = 60.0
+_WS_DEAD_THRESHOLD = 900.0
+
+
 class FeishuAdapter(BasePlatformAdapter):
     """飞书平台适配器：通过 WebSocket 长连接接收消息。"""
 
@@ -216,7 +227,10 @@ class FeishuAdapter(BasePlatformAdapter):
         self._dedup = MessageDeduplicator()
         self._ws_client: Any | None = None
         self._ws_thread: threading.Thread | None = None
+        self._ws_watch_thread: threading.Thread | None = None
         self._stopped: bool = False  # 热重载时标记为 True，不再处理新消息
+        self._ws_retry_stop = threading.Event()  # shutdown 时中断退避等待与巡检
+        self._ws_in_backoff: bool = False  # _ws_runner 正在退避等待（巡检跳过）
         self._lark_client = (
             lark.Client.builder()
             .app_id(self.app_id)
@@ -232,7 +246,21 @@ class FeishuAdapter(BasePlatformAdapter):
     # ─── BasePlatformAdapter 接口 ─────────────────────────────────────────
 
     def start(self) -> None:
-        """启动 WebSocket 长连接（非阻塞，线程中运行）。"""
+        """启动 WebSocket 长连接（非阻塞，线程中运行）。
+
+        实际连接在 _ws_runner 中进行并带重建重试；另起 _ws_watchdog 巡检连接活性。
+        """
+        self._ws_retry_stop.clear()
+        self._ws_thread = threading.Thread(
+            target=self._ws_runner, daemon=True, name="feishu-ws"
+        )
+        self._ws_watch_thread = threading.Thread(
+            target=self._ws_watchdog, daemon=True, name="feishu-ws-watch"
+        )
+        self._ws_thread.start()
+        self._ws_watch_thread.start()
+
+    def _build_ws_client(self) -> Any:
         handler = (
             lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(self._handle_message)
@@ -248,7 +276,7 @@ class FeishuAdapter(BasePlatformAdapter):
             .register_p2_im_message_message_read_v1(lambda data: None)
             .build()
         )
-        self._ws_client = lark.ws.Client(
+        client = lark.ws.Client(
             self.app_id,
             self.app_secret,
             event_handler=handler,
@@ -256,12 +284,100 @@ class FeishuAdapter(BasePlatformAdapter):
         )
         # 抑制 Lark SDK 的 stdout 日志（lark_oapi 导入时自动添加了 stdout handler）
         _suppress_lark_stdout()
-        t = threading.Thread(target=self._ws_client.start, daemon=True, name="feishu-ws")
-        self._ws_thread = t
-        t.start()
+        return client
+
+    def _should_stop(self) -> bool:
+        return self._stopped or self._ws_retry_stop.is_set()
+
+    def _wait_with_stop(self, delay: float) -> bool:
+        """可被 shutdown / 热重载中断的等待；返回 True 表示应停止。"""
+        deadline = time.monotonic() + delay
+        while True:
+            if self._should_stop():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._ws_retry_stop.wait(min(0.5, remaining)):
+                return True
+
+    def _ws_runner(self) -> None:
+        """WS 线程主体：Client.start() 阻塞运行；抛异常则以指数退避重建 client 重试。
+
+        - 凭证错误等 ClientException：SDK 不重连直接 raise，这里接住并打 ERROR，
+          每次重试都重建 client；凭证修正后 daemon_reload 会用新 adapter 替换本实例
+          （_stopped=True），本循环随之退出。
+        - 稳定运行超过 60s 后再失败视为新故障，退避计数归零。
+        """
+        attempt = 0
+        while not self._should_stop():
+            started_at = time.monotonic()
+            try:
+                self._ws_client = self._build_ws_client()
+                if self._should_stop():  # 构建期间被热重载标记
+                    return
+                self._ws_client.start()
+                logger.info("[feishu] WebSocket 线程已结束")
+                return
+            except Exception as e:
+                if self._should_stop():
+                    return
+                if time.monotonic() - started_at > 60:
+                    attempt = 0
+                attempt += 1
+                delay = min(_WS_RETRY_BASE * (2 ** (attempt - 1)), _WS_RETRY_MAX)
+                logger.error(
+                    f"[feishu] WebSocket 线程异常退出（第 {attempt} 次）: {e}，{delay:.0f}s 后重建连接"
+                )
+                if attempt == 1 and ("app_id" in str(e) or "app_secret" in str(e)):
+                    logger.error(
+                        "[feishu] 请修正 config.yaml 的 feishu.app_id / app_secret"
+                        "（保存后自动热重载，无需重启）"
+                    )
+                self._ws_in_backoff = True
+                try:
+                    if self._wait_with_stop(delay):
+                        return
+                finally:
+                    self._ws_in_backoff = False
+
+    def _ws_watchdog(self) -> None:
+        """连接活性巡检：线程活着但长时间无连接 → 停掉 SDK 事件循环，触发 _ws_runner 重建。"""
+        dead_since: float | None = None
+        while not self._wait_with_stop(_WS_WATCH_INTERVAL):
+            ws, th = self._ws_client, self._ws_thread
+            if ws is None or th is None or not th.is_alive() or self._ws_in_backoff:
+                dead_since = None  # _ws_runner 自行处理
+                continue
+            if getattr(ws, "_conn", None) is not None:
+                dead_since = None
+                continue
+            now = time.monotonic()
+            if dead_since is None:
+                dead_since = now
+                logger.warning("[feishu] WebSocket 当前无连接，等待 SDK 自动重连")
+            elif now - dead_since >= _WS_DEAD_THRESHOLD:
+                logger.error(
+                    f"[feishu] WebSocket 断开超过 {_WS_DEAD_THRESHOLD:.0f}s 仍未恢复，强制重建连接"
+                )
+                self._stop_ws_loop()
+                dead_since = None
+
+    @staticmethod
+    def _stop_ws_loop() -> None:
+        """线程安全地停掉 lark SDK 模块级事件循环，使阻塞中的 Client.start() 抛 RuntimeError 返回。"""
+        try:
+            from lark_oapi.ws import client as lark_ws_client_mod
+
+            loop = getattr(lark_ws_client_mod, "loop", None)
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(loop.stop)
+        except Exception as e:
+            logger.error(f"[feishu] 停止 WebSocket 事件循环失败: {e}")
 
     async def shutdown(self, timeout: float = 30.0) -> None:
         """优雅关闭 WebSocket 连接。"""
+        self._ws_retry_stop.set()  # 让退避等待 / 巡检线程立即退出
         ws = self._ws_client
         if ws is not None:
             for name in ("stop", "close", "interrupt"):

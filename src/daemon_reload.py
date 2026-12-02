@@ -156,12 +156,29 @@ def _start_config_watcher(pm, config: dict) -> None:
     logger.info("[daemon] config watcher 已启动")
 
 
+def _stop_old_feishu_ws(old_adapter, join_timeout: float = 2.0) -> None:
+    """停掉旧 adapter 的 WS 线程：置停止事件 + 停事件循环 + 等线程退出。"""
+    try:
+        old_adapter._ws_retry_stop.set()
+        old_adapter._stop_ws_loop()
+        th = getattr(old_adapter, "_ws_thread", None)
+        if th is not None and th.is_alive():
+            th.join(timeout=join_timeout)
+            if th.is_alive():
+                logger.warning(
+                    f"[daemon] 旧飞书 WS 线程 {join_timeout:.0f}s 内未退出，新 adapter 将自行重试"
+                )
+    except Exception as e:
+        logger.error(f"[daemon] 停止旧飞书 WS 线程失败: {e}")
+
+
 def _reload_feishu_adapter(pm, config: dict | None = None) -> None:
     """热重载飞书 adapter：标记旧 adapter 为 stopped，创建新的替换。
 
-    不关闭旧 WS client（lark SDK 内部用 asyncio.get_event_loop()，
-    在新线程里 run_until_complete 会跟已有 running loop 冲突导致崩溃）。
-    旧 adapter 被 _stopped=True 标记后不再处理新消息，自然被 GC 回收。
+    旧 WS 线程若仍阻塞在 Client.start()（事件循环在跑），新 adapter 在另一线程
+    run_until_complete 会撞上 "This event loop is already running" → 新连接永远建不起来。
+    所以先用 _stop_ws_loop() 线程安全地停掉旧事件循环并等旧线程退出，再启动新 adapter
+    （2026-12-01 之前只是标记 _stopped 不停 loop，旧连接若已死则热重载无效）。
     """
     from src.core.config import load_config
     from src.platforms.adapters.feishu import FeishuAdapter
@@ -177,6 +194,7 @@ def _reload_feishu_adapter(pm, config: dict | None = None) -> None:
             logger.info("[daemon] 旧飞书 adapter 已标记为 stopped")
         except Exception as e:
             logger.error(f"[daemon] 标记旧飞书 adapter 失败: {e}")
+        _stop_old_feishu_ws(old_adapter)
 
     feishu_cfg = config.get("feishu", {})
     app_id = feishu_cfg.get("app_id", "").strip()

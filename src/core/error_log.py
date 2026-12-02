@@ -22,7 +22,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.core.redact import redact_obj, redact_text
+
 logger = logging.getLogger(__name__)
+def _harden_error_log() -> None:
+    """errors.jsonl 权限收紧：目录 0700、文件 0600。
+
+    该文件带 messages/tool 快照，可能含对话里粘贴的密钥。
+    """
+    try:
+        ERRORS_LOG.parent.chmod(0o700)
+        if ERRORS_LOG.exists():
+            ERRORS_LOG.chmod(0o600)
+    except OSError:
+        pass
+
 
 LAMIX_DIR = Path.home() / ".lamix"
 ERRORS_LOG = LAMIX_DIR / "memory" / "errors.jsonl"
@@ -95,10 +109,10 @@ def log_error(
         record["tool_name"] = tool_name
     if tool_arguments:
         # 截断参数避免过大
-        args_str = json.dumps(tool_arguments, ensure_ascii=False, default=str)
+        args_str = json.dumps(redact_obj(tool_arguments), ensure_ascii=False, default=str)
         record["tool_arguments"] = args_str[:2000]
     if tool_result:
-        record["tool_result"] = tool_result[:2000]
+        record["tool_result"] = redact_text(tool_result)[:2000]
 
     # 异常 traceback
     if exception:
@@ -128,7 +142,7 @@ def _snapshot_messages(messages: list[dict]) -> dict[str, Any]:
         # content
         content = msg.get("content", "")
         if content:
-            entry["content"] = str(content)[:500]
+            entry["content"] = redact_text(str(content))[:500]
 
         # tool_calls（assistant 消息）
         tool_calls = msg.get("tool_calls")
@@ -137,7 +151,7 @@ def _snapshot_messages(messages: list[dict]) -> dict[str, Any]:
                 {
                     "id": tc.get("id"),
                     "name": tc.get("function", {}).get("name"),
-                    "arguments": str(tc.get("function", {}).get("arguments", ""))[:500],
+                    "arguments": redact_text(str(tc.get("function", {}).get("arguments", "")))[:500],
                 }
                 for tc in tool_calls
             ]
@@ -156,6 +170,7 @@ def _append(record: dict[str, Any]) -> None:
     """追加一条记录到 errors.jsonl，自动轮转。"""
     try:
         ERRORS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        _harden_error_log()
 
         if ERRORS_LOG.exists() and ERRORS_LOG.stat().st_size > _MAX_LOG_BYTES:
             _rotate()

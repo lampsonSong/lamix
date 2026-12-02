@@ -63,6 +63,9 @@ class LLMClient:
             api_key=api_key if api_key else "not-needed",
             base_url=base_url,
             timeout=timeout,
+            # SDK 不做内部重试：超时 / 5xx / 限流交给 Agent._chat_with_fallback
+            # 切 fallback 或整轮退避重试（SDK 默认 max_retries=2 会让一次超时拖到 3×timeout ≈182s）
+            max_retries=0,
         )
         self.messages: list[dict[str, Any]] = []
         self._prompt_builder = PromptBuilder(model=model, channel=channel)

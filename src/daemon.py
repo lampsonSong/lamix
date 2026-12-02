@@ -77,6 +77,22 @@ from src.daemon_reload import (
 from src.daemon_state import _shutdown
 
 logger = logging.getLogger(__name__)
+def _harden_log_dir(log_dir: Path) -> None:
+    """日志目录 0700；目录内日志文件 0600。
+
+    日志会带工具参数与 tool result 原文，可能含对话里粘贴的密钥；
+    默认 umask 建出来是 0644，同机其他账号可读。
+    """
+    try:
+        log_dir.chmod(0o700)
+        for f in log_dir.glob("*.log"):
+            try:
+                f.chmod(0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
 
 LOG_DIR = LAMIX_DIR / "logs"
 _DAEMON_PID_PATH = LOG_DIR / "daemon.pid"
@@ -333,6 +349,7 @@ def main() -> None:
     _check_single_instance()
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _harden_log_dir(LOG_DIR)
 
     file_handler = logging.FileHandler(
         LOG_DIR / "daemon_error.log",

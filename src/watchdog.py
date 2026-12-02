@@ -40,6 +40,22 @@ from src.core.process_launch import (
 from src.platforms.process_manager import get_process_manager
 import logging
 logger = logging.getLogger(__name__)
+def _harden_log_dir(log_dir: Path) -> None:
+    """日志目录 0700；目录内日志文件 0600。
+
+    日志会带工具参数与 tool result 原文，可能含对话里粘贴的密钥；
+    默认 umask 建出来是 0644，同机其他账号可读。
+    """
+    try:
+        log_dir.chmod(0o700)
+        for f in log_dir.glob("*.log"):
+            try:
+                f.chmod(0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
 
 from src.core.constants import HEARTBEAT_TIMEOUT, WATCHDOG_INTERVAL
 LOG_DIR = LAMIX_DIR / "logs"
@@ -69,6 +85,7 @@ def _get_lamix_bin() -> str | None:
 def _log(msg: str) -> None:
     """写日志。"""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _harden_log_dir(LOG_DIR)
     log_file = LOG_DIR / "watchdog.log"
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{ts}] {msg}\n"

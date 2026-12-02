@@ -17,6 +17,8 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+
+from src.core.redact import redact_obj
 from typing import Any, Literal
 from src.core.config import SKILLS_DIR, PROJECTS_DIR
 
@@ -1208,7 +1210,7 @@ def write_tool_call_trace(
         "session_id": session_id,
         "id": tool_call_id,
         "name": name,
-        "arguments": json.dumps(arguments, ensure_ascii=False),  # 序列化为字符串
+        "arguments": json.dumps(redact_obj(arguments), ensure_ascii=False),  # 序列化为字符串（密钥脱敏）
     }
     append_trace(session_id, row)
     return row

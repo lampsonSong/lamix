@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.core.redact import redact_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -138,7 +140,7 @@ def record_tool_call(name: str, args_preview: str) -> None:
     """记录一次工具调用。"""
     if _active_audit is None:
         return
-    _active_audit.tool_calls.append({"name": name, "args_preview": args_preview[:200]})
+    _active_audit.tool_calls.append({"name": name, "args_preview": redact_text(args_preview)[:200]})
 
 
 def record_llm_output(text: str) -> None:

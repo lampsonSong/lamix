@@ -21,6 +21,7 @@ from src.core.compaction import CompactionConfig, CompactionResult, apply_compac
 from src.planning.steps import Plan, PlanStatus
 from src.memory import session_store as _session_store
 from src.core.error_log import log_error as _log_error, SOURCE_LLM as _SRC_LLM, SOURCE_TOOL as _SRC_TOOL
+from src.core.redact import redact_text
 
 if TYPE_CHECKING:
     from src.skills.manager import Skill
@@ -31,7 +32,15 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MAX_TOOL_ROUNDS = 30
 
 
+
 class Agent:
+    # LLM 调用链重试参数（2026-12-01 定；类属性便于按实例/测试覆盖）
+    # - PRIMARY_TIMEOUT：主模型单次请求超时，与 fallback 对齐（60s 会误杀大上下文的正常慢响应）
+    # - FULL_CHAIN_BACKOFF：主模型 + 全部 fallback 整轮都失败后的退避重试（秒）；
+    #   只对可重试错误（超时 / 网络 / 5xx / 限流）生效，认证 / 404 / 400 这类 fatal 不重试
+    PRIMARY_TIMEOUT: int = 90
+    FULL_CHAIN_BACKOFF: tuple[int, ...] = (5, 15)
+
     def __init__(
         self,
         llm: LLMClient,
@@ -350,122 +359,147 @@ class Agent:
                     )
                 # 继续走下面的正常流程
 
-        # 1. 先试主模型（默认60s）
-        _no_fallback = False
-        _fatal_error: Exception | None = None
-        # 写 system_prompt trace（hash 去重）
-        if self.session_id and self.llm.messages and self.llm.messages[0].get("role") == "system":
-            system_content = self.llm.messages[0].get("content", "")
-            if system_content:
-                _session_store.write_system_prompt_trace(self.session_id, system_content)
+        # ── 全链路重试 ────────────────────────────────────────────────
+        # 一轮 = 主模型 + 全部 fallback。整轮失败且其中有「可重试」错误（超时 / 网络 / 5xx / 限流）
+        # 时退避后再跑一轮；认证 / 404 / 400 这类 fatal 的模型记入黑名单，后续轮次直接跳过。
+        # 背景：2026-12-01 20:47 GLM 超时（SDK 内部重试 3 次 ≈182s）后直接抛错，任务中断。
+        fatal_models: set[str] = set()
+        last_error: Exception | None = None
+        attempt = 0
 
-        # 记录 LLM 调用开始时间（用于计算 duration_ms）
-        _call_start = _session_store._now_ms()
-        _call_model = self.llm.model
+        for attempt in range(len(self.FULL_CHAIN_BACKOFF) + 1):
+            if attempt > 0:
+                backoff = self.FULL_CHAIN_BACKOFF[attempt - 1]
+                logger.warning(f"全链路第 {attempt} 轮失败，{backoff}s 后重试: {last_error}")
+                self._on_model_switch(f"所有模型暂时不可用，{backoff}s 后第 {attempt + 1} 次重试...")
+                self.check_interrupt()
+                _time.sleep(backoff)
+                self.check_interrupt()
+                self._sanitize_tool_messages()
 
-        try:
-            result = self.adapter.chat(self.llm.messages, tools=tools)
-            # 写 llm_call trace（成功）
-            _call_end = _session_store._now_ms()
-            parsed = self.adapter.parse_response(result)
-            input_tokens = getattr(result.usage, 'prompt_tokens', 0) if result.usage else 0
-            output_tokens = getattr(result.usage, 'completion_tokens', 0) if result.usage else 0
-            _session_store.write_llm_call_trace(
-                self.session_id,
-                model=_call_model,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                duration_ms=_call_end - _call_start,
-                stop_reason=parsed.finish_reason or "stop",
-            )
-            return result
-        except LLMContextTooLongError:
-            raise
-        except (LLMFatalError, LLMRateLimitError, LLMRetryableError) as e:
-            # 写 llm_error trace + 错误日志
-            if self.session_id:
-                _session_store.write_llm_error_trace(
-                    self.session_id,
-                    model=self.llm.model,
-                    error_type=type(e).__name__,
-                    detail=str(e)[:500],
-                    duration_ms=_session_store._now_ms() - _call_start,
-                )
-                _log_error(
-                    type(e).__name__, str(e)[:500], _SRC_LLM,
-                    session_id=self.session_id,
-                    detail={'model': self.llm.model, 'duration_ms': _session_store._now_ms() - _call_start},
-                    messages_snapshot=self.llm.messages,
-                    exception=e,
-                )
-            if not self.fallback_models:
-                raise
-            # 如果是参数错误（400），说明 messages 有问题，不 fallback
-            if isinstance(e, LLMFatalError) and "400" in str(e) and "tool_call" in str(e):
-                logger.warning(f"主模型 {self.llm.model} 返回参数错误（疑似 messages 不完整），不 fallback: {e}")
-                _no_fallback = True
-                _fatal_error = e
+            had_retryable = False
+
+            # 1. 先试主模型（SDK 层不内部重试，超时即切 fallback）
+            if self.llm.model in fatal_models:
+                logger.info(f"主模型 {self.llm.model} 已 fatal 失败，本轮跳过")
             else:
-                logger.warning(f"主模型 {self.llm.model} 调用失败（{type(e).__name__}），尝试 fallback: {e}")
-                self._on_model_switch(f"主模型 {self.llm.model} 失败，切换 fallback...")
+                _call_start = _session_store._now_ms()
+                _call_model = self.llm.model
+                try:
+                    result = self.adapter.chat(self.llm.messages, tools=tools, timeout=self.PRIMARY_TIMEOUT)
+                    # 写 llm_call trace（成功）
+                    _call_end = _session_store._now_ms()
+                    parsed = self.adapter.parse_response(result)
+                    input_tokens = getattr(result.usage, 'prompt_tokens', 0) if result.usage else 0
+                    output_tokens = getattr(result.usage, 'completion_tokens', 0) if result.usage else 0
+                    _session_store.write_llm_call_trace(
+                        self.session_id,
+                        model=_call_model,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        duration_ms=_call_end - _call_start,
+                        stop_reason=parsed.finish_reason or "stop",
+                    )
+                    return result
+                except LLMContextTooLongError:
+                    raise
+                except (LLMFatalError, LLMRateLimitError, LLMRetryableError) as e:
+                    last_error = e
+                    # 写 llm_error trace + 错误日志
+                    if self.session_id:
+                        _session_store.write_llm_error_trace(
+                            self.session_id,
+                            model=self.llm.model,
+                            error_type=type(e).__name__,
+                            detail=str(e)[:500],
+                            duration_ms=_session_store._now_ms() - _call_start,
+                        )
+                        _log_error(
+                            type(e).__name__, str(e)[:500], _SRC_LLM,
+                            session_id=self.session_id,
+                            detail={'model': self.llm.model, 'duration_ms': _session_store._now_ms() - _call_start},
+                            messages_snapshot=self.llm.messages,
+                            exception=e,
+                        )
+                    if isinstance(e, LLMFatalError):
+                        fatal_models.add(self.llm.model)
+                        # 参数错误（400）且疑似 tool_call 不完整：messages 有问题，换模型也没用
+                        if "400" in str(e) and "tool_call" in str(e):
+                            logger.warning(f"主模型 {self.llm.model} 返回参数错误（疑似 messages 不完整），不 fallback: {e}")
+                            raise
+                        logger.warning(f"主模型 {self.llm.model} fatal 失败（{type(e).__name__}），切换 fallback: {e}")
+                    else:
+                        had_retryable = True
+                        logger.warning(f"主模型 {self.llm.model} 调用失败（{type(e).__name__}），尝试 fallback: {e}")
+                    self._on_model_switch(f"主模型 {self.llm.model} 失败，切换 fallback...")
 
-        # 如果是 400+tool_call 错误，直接上抛，不走 fallback
-        if _no_fallback:
-            raise _fatal_error or LLMFatalError("主模型参数错误")
+            # 2. 按供应商分组重排 fallback：优先尝试不同供应商的模型
+            ordered = self._order_fallbacks(self.llm.base_url)
 
-        # 2. 按供应商分组重排 fallback：优先尝试不同供应商的模型
-        primary_base = self.llm.base_url
-        ordered = self._order_fallbacks(primary_base)
-
-        # 3. 依次试 fallback，统一 90s 超时（复杂 prompt 需要更长推理时间）
-        FALLBACK_TIMEOUT = 90
-        for fb_llm, fb_adapter in ordered:
-            logger.warning(f"尝试 fallback: {fb_llm.model} (timeout={FALLBACK_TIMEOUT}s)")
-            self._on_model_switch(f"尝试 {fb_llm.model}...")
-            try:
-                fb_llm.messages = list(self.llm.messages)
-                _fb_start = _session_store._now_ms()
-                result = fb_adapter.chat(fb_llm.messages, tools=tools, timeout=FALLBACK_TIMEOUT)
-                _fb_end = _session_store._now_ms()
-                self._on_model_switch(f"已切换到 {fb_llm.model}")
-                # 写 llm_call trace（fallback 成功）
-                parsed = self.adapter.parse_response(result)
-                input_tokens = getattr(result.usage, 'prompt_tokens', 0) if result.usage else 0
-                output_tokens = getattr(result.usage, 'completion_tokens', 0) if result.usage else 0
-                _session_store.write_llm_call_trace(
-                    self.session_id,
-                    model=fb_llm.model,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    duration_ms=_fb_end - _fb_start,
-                    stop_reason=parsed.finish_reason or "stop",
-                )
-                # 缓存成功的 fallback 模型，10 分钟内直接用
-                self._set_fallback_cache(fb_llm, fb_adapter, ttl_seconds=600)
-                return result
-            except LLMContextTooLongError:
-                # prompt 超长换模型也没用，直接上抛
-                raise
-            except (LLMFatalError, LLMRateLimitError, LLMRetryableError) as e:
-                logger.warning(f"fallback {fb_llm.model} 也失败（{type(e).__name__}）: {e}")
-                # 写 llm_error trace + 错误日志
-                if self.session_id:
-                    _session_store.write_llm_error_trace(
+            # 3. 依次试 fallback，统一 90s 超时（复杂 prompt 需要更长推理时间）
+            FALLBACK_TIMEOUT = 90
+            for fb_llm, fb_adapter in ordered:
+                if fb_llm.model in fatal_models:
+                    continue
+                logger.warning(f"尝试 fallback: {fb_llm.model} (timeout={FALLBACK_TIMEOUT}s)")
+                self._on_model_switch(f"尝试 {fb_llm.model}...")
+                try:
+                    fb_llm.messages = list(self.llm.messages)
+                    _fb_start = _session_store._now_ms()
+                    result = fb_adapter.chat(fb_llm.messages, tools=tools, timeout=FALLBACK_TIMEOUT)
+                    _fb_end = _session_store._now_ms()
+                    self._on_model_switch(f"已切换到 {fb_llm.model}")
+                    # 写 llm_call trace（fallback 成功）
+                    parsed = self.adapter.parse_response(result)
+                    input_tokens = getattr(result.usage, 'prompt_tokens', 0) if result.usage else 0
+                    output_tokens = getattr(result.usage, 'completion_tokens', 0) if result.usage else 0
+                    _session_store.write_llm_call_trace(
                         self.session_id,
                         model=fb_llm.model,
-                        error_type=type(e).__name__,
-                        detail=str(e)[:500],
-                        duration_ms=_session_store._now_ms() - _fb_start,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        duration_ms=_fb_end - _fb_start,
+                        stop_reason=parsed.finish_reason or "stop",
                     )
-                    _log_error(
-                        type(e).__name__, str(e)[:500], _SRC_LLM,
-                        session_id=self.session_id,
-                        detail={'model': fb_llm.model, 'duration_ms': _session_store._now_ms() - _fb_start, 'is_fallback': True},
-                        messages_snapshot=self.llm.messages,
-                        exception=e,
-                    )
-                continue
+                    # 缓存成功的 fallback 模型，10 分钟内直接用
+                    self._set_fallback_cache(fb_llm, fb_adapter, ttl_seconds=600)
+                    return result
+                except LLMContextTooLongError:
+                    # prompt 超长换模型也没用，直接上抛
+                    raise
+                except (LLMFatalError, LLMRateLimitError, LLMRetryableError) as e:
+                    last_error = e
+                    if isinstance(e, LLMFatalError):
+                        fatal_models.add(fb_llm.model)
+                    else:
+                        had_retryable = True
+                    logger.warning(f"fallback {fb_llm.model} 也失败（{type(e).__name__}）: {e}")
+                    # 写 llm_error trace + 错误日志
+                    if self.session_id:
+                        _session_store.write_llm_error_trace(
+                            self.session_id,
+                            model=fb_llm.model,
+                            error_type=type(e).__name__,
+                            detail=str(e)[:500],
+                            duration_ms=_session_store._now_ms() - _fb_start,
+                        )
+                        _log_error(
+                            type(e).__name__, str(e)[:500], _SRC_LLM,
+                            session_id=self.session_id,
+                            detail={'model': fb_llm.model, 'duration_ms': _session_store._now_ms() - _fb_start, 'is_fallback': True},
+                            messages_snapshot=self.llm.messages,
+                            exception=e,
+                        )
+                    continue
 
+            if not had_retryable:
+                # 整轮都是 deterministic 失败（认证 / 404 / 400），再试也没用
+                break
+
+        if last_error is not None:
+            raise LLMFatalError(
+                f"所有模型（含 fallback）均调用失败（已尝试 {attempt + 1} 轮）: {last_error}"
+            ) from last_error
         raise LLMFatalError("所有模型（含 fallback）均调用失败")
 
     def _run_tool_loop(self) -> str:
@@ -551,7 +585,10 @@ class Agent:
                     # 检查中断（每个工具调用执行前）
                     self.check_interrupt()
 
-                    logger.info(f"tool_loop round {round_num+1}: dispatch {tc.name}({tc.raw_arguments[:200]})")
+                    logger.info(
+                        f"tool_loop round {round_num+1}: dispatch "
+                        f"{tc.name}({redact_text(tc.raw_arguments)[:200]})"
+                    )
 
                     # 写 tool_call trace
                     if self.session_id:
@@ -685,8 +722,8 @@ class Agent:
         """
         if self.progress_callback:
             try:
-                args_preview = args[:80] + ("..." if len(args) > 80 else "")
-                result_preview = result[:120] + ("..." if len(result) > 120 else "")
+                args_preview = redact_text(args)[:80] + ("..." if len(args) > 80 else "")
+                result_preview = redact_text(result)[:120] + ("..." if len(result) > 120 else "")
                 self.progress_callback({
                     "type": "tool_progress",
                     "round": round_num,
@@ -700,8 +737,8 @@ class Agent:
         # Fallback：progress_callback 不可用时，通过 interim_sender 发文本进度
         if self.interim_sender:
             try:
-                args_preview = args[:60] + ("..." if len(args) > 60 else "")
-                result_preview = result[:80] + ("..." if len(result) > 80 else "")
+                args_preview = redact_text(args)[:60] + ("..." if len(args) > 60 else "")
+                result_preview = redact_text(result)[:80] + ("..." if len(result) > 80 else "")
                 self.interim_sender(f">{tool_name}({args_preview})\n  {result_preview}")
             except Exception:
                 pass
