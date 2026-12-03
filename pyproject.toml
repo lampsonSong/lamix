@@ -9,6 +9,7 @@ description = "一起认识这个世界的AI伙计"
 requires-python = ">=3.11"
 dependencies = [
     "openai>=1.30.0",
+    "mcp>=1.20,<2",
     "prompt_toolkit>=3.0.0",
     "pyyaml>=6.0",
     "httpx>=0.27.0",

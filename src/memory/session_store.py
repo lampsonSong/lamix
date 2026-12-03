@@ -10,6 +10,7 @@ SQLite search.db 是加速层（FTS5 + sessions/segments 表）。
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import hashlib
@@ -416,6 +417,7 @@ def create_session(source: str = "cli") -> SessionInfo:
         "type": "session_start",
         "session_id": sid,
         "source": source,
+        "cwd": os.getcwd(),
     }
     _jsonl_append(sid, start_row, source=source)
 
@@ -1270,7 +1272,7 @@ def write_tool_result_trace(
         encoding="utf-8",
     )
 
-    return {
+    row = {
         "ts": now_ms,
         "type": "tool_result",
         "session_id": session_id,
@@ -1279,6 +1281,8 @@ def write_tool_result_trace(
         "result_ref": hash_key,
         "error": error,
     }
+    append_trace(session_id, row)
+    return row
 
 
 # ── GC / 清理策略 ──────────────────────────────────────────────────────

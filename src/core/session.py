@@ -266,6 +266,9 @@ class Session(SessionCommandsMixin):
 
         包含：安装默认技能 → 加载记忆/技能 → 创建 LLM → 创建 Agent → 初始化飞书。
         """
+        from src.core.mcp_client import configure as configure_mcp
+        configure_mcp(config.get("mcp_servers"))
+
         _install_default_skills()
         _install_default_memory()
 
