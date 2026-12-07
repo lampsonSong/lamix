@@ -80,6 +80,14 @@ class PlatformManager:
             self.register(adapter)
             await self._start_adapter_with_retry(adapter)
 
+        temporal_cfg = self._config.get("temporal", {})
+        if temporal_cfg.get("enabled", False):
+            from src.durable.runtime import TemporalRuntime
+            runtime = TemporalRuntime(temporal_cfg)
+            await runtime.start()
+            self._background_mgr.temporal = runtime
+            self._background_mgr.temporal_loop = self._loop
+
         # 信号处理
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -95,6 +103,9 @@ class PlatformManager:
             while self._running:
                 await asyncio.sleep(1)
         finally:
+            if self._background_mgr.temporal is not None:
+                await self._background_mgr.temporal.stop()
+                self._background_mgr.temporal = None
             for adapter in self._adapters.values():
                 try:
                     await adapter.shutdown()

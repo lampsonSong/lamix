@@ -1,7 +1,7 @@
 """后台任务管理器：支持用户将任务放到后台执行，完成后推送结果。
 
 设计原则：
-- 不做 TaskQueue、不做持久化、不做状态机
+- temporal.enabled 时使用持久化 Workflow；否则保留旧线程模式
 - 后台任务用独立 Agent 实例，从发起 session 提取 ContextSnapshot 继承上下文
 - 完成后通过 PlatformManager.schedule_async() 安全推送结果，不在线程中 asyncio.run()
 """
@@ -40,6 +40,8 @@ class BackgroundTaskManager:
     def __init__(self) -> None:
         self._tasks: dict[str, BackgroundTask] = {}
         self._lock = threading.Lock()
+        self.temporal = None
+        self.temporal_loop = None
 
     @classmethod
     def instance(cls) -> "BackgroundTaskManager":
@@ -57,6 +59,15 @@ class BackgroundTaskManager:
     ) -> str:
         """启动后台任务，返回 task_id。"""
         task_id = f"bg_{datetime.now().strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}"
+        if self.temporal is not None:
+            messages = [{"role": "system", "content": snapshot.system_prompt}]
+            # Preserve background context as data, without orphaned tool calls.
+            context = "\n".join(f"{m.get('role')}: {m.get('content', '')}" for m in snapshot.recent_messages)
+            messages.append({"role": "user", "content": f"Background context:\n{context}\nProject: {snapshot.project_context or ''}\nTask: {prompt}"})
+            task = dict(task_id=task_id, platform=platform, chat_id=chat_id,
+                        thread_id=thread_id, messages=messages)
+            self._temporal_call(self.temporal.submit(task))
+            return task_id
         task = BackgroundTask(
             task_id=task_id,
             prompt=prompt,
@@ -73,6 +84,8 @@ class BackgroundTaskManager:
 
     def cancel(self, task_id: str) -> bool:
         """取消任务。只对 running 状态有效。"""
+        if self.temporal is not None:
+            return self._temporal_call(self.temporal.cancel(task_id))
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -84,6 +97,8 @@ class BackgroundTaskManager:
 
     def list(self) -> list[dict]:
         """查看运行中的任务。"""
+        if self.temporal is not None:
+            return self._temporal_call(self.temporal.list())
         with self._lock:
             return [
                 {
@@ -94,6 +109,18 @@ class BackgroundTaskManager:
                 }
                 for t in self._tasks.values()
             ]
+
+    def _temporal_call(self, coro):
+        import asyncio
+        try:
+            if asyncio.get_running_loop() is self.temporal_loop:
+                coro.close()
+                raise RuntimeError("Call background task controls from a worker thread")
+        except RuntimeError as exc:
+            if str(exc) != "no running event loop":
+                raise
+        future = asyncio.run_coroutine_threadsafe(coro, self.temporal_loop)
+        return future.result(timeout=30)
 
     def _remove(self, task_id: str) -> None:
         with self._lock:

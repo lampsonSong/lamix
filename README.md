@@ -146,6 +146,19 @@ cd lamix
   pip install -e .
   ```
 
+**可选：安装 Temporal 后台任务支持**
+
+```bash
+pip install -e ".[temporal]"
+# 同时安装飞书、桌面等集成：
+pip install -e ".[all,temporal]"
+# 使用 uv：
+uv sync --extra temporal --extra all
+```
+
+`temporalio` 是 Python SDK，可选依赖 `temporal` 已在 `pyproject.toml` 声明并锁定到 `uv.lock`。
+它不包含 Temporal Server；仅安装 SDK 不会启用持久后台任务。启用步骤见下方「Temporal 持久后台任务」。
+
 **3. 启动**
 
 ```bash
@@ -316,13 +329,35 @@ Daemon 每天凌晨 4 点自动执行审计（硬编码，不可配置）。扫�
 用途：检验 skill 是否按预期工作流执行，发现遗漏步骤，持续改进 skill 质量。
 ### 后台任务
 
-Lamix 支持将耗时任务放到后台执行，不阻塞当前对话：
+Lamix 支持将耗时任务放到后台执行，不阻塞当前对话。默认使用进程内线程，继承发起时的上下文，支持任务列表和结果推送。默认模式的任务状态不持久化，进程退出后不会自动恢复；取消主要阻止结果推送，不保证停止正在执行的操作。
 
-- **独立 Agent**：后台任务创建独立的 Agent 实例，继承发起时的上下文快照（对话历史、项目信息、Skills）
-- **结果推送**：任务完成后自动通过原渠道（飞书/CLI）推送结果
-- **任务管理**：支持查看运行中的任务、取消任务
+#### Temporal 持久后台任务（可选）
 
-典型场景：长时间运行的代码分析、批量文件处理、需要等待的外部命令。对话中直接说把这个任务放到后台即可。
+启用后，每个后台任务对应一个 Workflow，模型决策、单次工具执行和结果通知分别作为 Activity。已记录完成的步骤可在 Workflow Worker 重启后继续衔接，任务列表和取消由 Temporal 管理。
+
+1. 按上方命令安装 `temporal` 可选依赖。
+2. 单独安装 [Temporal CLI](https://github.com/temporalio/cli)，运行带持久数据库的本地开发服务（macOS/Linux）：
+
+   ```bash
+   mkdir -p "$HOME/.lamix/temporal"
+   temporal server start-dev --ip 127.0.0.1 --db-filename "$HOME/.lamix/temporal/server.db"
+   ```
+
+3. 在 `~/.lamix/config.yaml` 添加：
+
+   ```yaml
+   temporal:
+     enabled: true
+     address: localhost:7233
+     namespace: default
+     task_queue: lamix-background
+   ```
+
+4. 保持 Temporal 服务运行，在另一个终端启动 `lamix gateway start`；已有实例需在当前任务结束后执行 `lamix gateway restart`。Worker 随多平台网关启动，单独运行 `lamix cli` 不会启动它。
+
+**当前边界：** 只接入新后台任务，现有运行中的任务不会自动迁移；普通聊天与 APScheduler 定时任务保持原执行方式。未知副作用的工具只执行一次，执行中崩溃会使任务失败，需要核查外部状态，不保证任意步骤无损恢复。工具取消会终止本地子进程，但无法撤销已提交的远端操作。Temporal 历史会保存任务上下文及工具结果，应连接可信服务。
+
+本地开发服务不等于生产部署。完整恢复语义、工具限制和测试方式见 [Temporal 接入说明](docs/temporal.md)。
 
 ### 桌面控制
 
