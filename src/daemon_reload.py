@@ -281,24 +281,21 @@ def _reload_config(pm, mgr, old_config: dict, new_config: dict) -> None:
 
 
 def _reload_llm_clients(mgr, config: dict) -> None:
-    """重建所有 session 的 LLM 客户端（主模型 + fallback）。"""
+    """重建所有 session 的 LLM 客户端（主模型 + fallback），并保留各 session 的对话历史。
+
+    背景（2026-12-08 10:47 事故）：旧实现只 build 一次客户端，把同一个 primary_llm 对象赋给
+    所有 session，再 set_system_context() 把 messages 重置成 [system]——config.yaml 一改，
+    所有在线 session 的对话历史全丢（多个 session 还共用同一个 messages 列表）。正在跑的
+    工具回合把 tool 结果追加到空历史上 → _sanitize_tool_messages 删掉孤立 tool 消息 →
+    发出去的 messages 只剩 system → MiniMax 400「chat content is empty (2013)」、
+    GLM 400「messages 参数非法」→ 全部 fatal →「所有模型（含 fallback）均调用失败」。
+
+    修法：每个 session 单独 build 一套客户端（LLMClient.messages 是可变状态，不能跨 session
+    共享），走 Agent.switch_llm（重建 system prompt + migrate_from 迁移非 system 历史），
+    并清掉指向旧配置模型的 fallback 缓存。channel 沿用 session 原值，不统一改成 cli。
+    """
     # _build_compaction_config 定义在 src.core.session（不是 src.core.compaction）
     from src.core.session import build_llm_clients, _build_compaction_config
-
-    (
-        primary_llm,
-        primary_adapter,
-        primary_name,
-        primary_cw,
-        llm_clients,
-    ) = build_llm_clients(config, channel="cli")
-
-    fallback_models: list[tuple[Any, Any]] = []
-    for name, cw in llm_clients.items():
-        if name != primary_name:
-            fallback_models.append((cw["llm"], cw["adapter"]))
-
-    compaction_cfg = _build_compaction_config(config, model_context_window=primary_cw)
 
     with mgr._lock:
         sessions = list(mgr._sessions.values())
@@ -307,16 +304,40 @@ def _reload_llm_clients(mgr, config: dict) -> None:
 
     for session in sessions:
         try:
-            session.agent.llm = primary_llm
-            session.agent.adapter = primary_adapter
-            session.agent._compaction_config = compaction_cfg
-            session.agent.fallback_models = fallback_models
-            session.agent.set_context()
+            agent = session.agent
+            old_llm = agent.llm
+            channel = getattr(old_llm, "channel", None) or "cli"
+
+            # 每个 session 一套独立客户端：messages 是实例上的可变状态，共享会串会话
+            (
+                primary_llm,
+                primary_adapter,
+                primary_name,
+                primary_cw,
+                llm_clients,
+            ) = build_llm_clients(config, channel=channel)
+
+            fallback_models: list[tuple[Any, Any]] = []
+            for name, cw in llm_clients.items():
+                if name != primary_name:
+                    fallback_models.append((cw["llm"], cw["adapter"]))
+
+            compaction_cfg = _build_compaction_config(config, model_context_window=primary_cw)
+
+            # switch_llm = 新客户端重建 system prompt + migrate_from 迁移非 system 历史
+            agent.switch_llm(primary_llm, primary_adapter, compaction_cfg)
+            agent.fallback_models = fallback_models
+            # 缓存里是旧配置的模型对象（可能已不在 models[] 里），必须清掉
+            agent._clear_fallback_cache()
 
             session.llm_clients = llm_clients
             session._current_model_name = primary_name
 
-            logger.info(f"[daemon] session {session.session_id} 的 LLM 客户端已重建")
+            n_history = sum(1 for m in primary_llm.messages if m.get("role") != "system")
+            logger.info(
+                f"[daemon] session {session.session_id} 的 LLM 客户端已重建"
+                f"（主模型 {primary_name}，已迁移历史 {n_history} 条）"
+            )
         except Exception as e:
             logger.error(f"[daemon] 重建 session LLM 客户端失败: {e}")
 
