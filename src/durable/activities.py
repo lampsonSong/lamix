@@ -1,5 +1,73 @@
 """Non-deterministic work stays outside workflow replay."""
+import contextvars
+import os
+import signal
+import subprocess
+import threading
+from contextlib import contextmanager
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
+
+# Rerunning a tool whose previous attempt already ran can duplicate external effects.
+TOOL_UNCERTAIN = 'ToolSideEffectUncertain'
+
+
+@contextmanager
+def _heartbeat_pulse(interval: float = 5.0, details=None):
+    """Heartbeat from a helper thread while blocking work owns the activity thread.
+
+    A sync activity runs in the worker pool, so a model call can block for minutes
+    without yielding. Without a pulse a killed worker is only noticed after
+    start_to_close_timeout; with one the server retries on the next worker.
+    """
+    context = contextvars.copy_context()
+    stop = threading.Event()
+
+    def pulse():
+        while not stop.wait(interval):
+            try:
+                if details is None:
+                    context.run(activity.heartbeat)
+                else:
+                    context.run(activity.heartbeat, details)
+            except Exception:
+                return  # activity finished, cancelled, or the worker is shutting down
+
+    thread = threading.Thread(target=pulse, daemon=True, name='lamix-heartbeat')
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+
+
+def _previous_pid(info) -> int | None:
+    """pid of the tool subprocess started by an earlier attempt of this activity."""
+    for item in info.heartbeat_details or ():
+        if isinstance(item, dict) and isinstance(item.get('pid'), int):
+            return item['pid']
+    return None
+
+
+def _is_tool_runner(pid: int) -> bool:
+    """True only when pid is still one of our tool subprocesses (guards pid reuse)."""
+    try:
+        out = subprocess.run(['ps', '-p', str(pid), '-o', 'command='],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return False
+    return 'src.durable.tool_runner' in out
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        if os.name == 'posix':
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 @activity.defn(name='lamix_decide')
@@ -9,12 +77,13 @@ def decide(data: dict) -> dict:
     from src.core.agent import Agent
     from src.core import tools
     from dataclasses import asdict
-    llm, adapter = _create_llm(load_config(), channel=data['channel'])
-    llm.messages = data['messages']
-    agent = Agent(llm, adapter)
-    unsupported = {'session', 'activate_tool_group', 'task_schedule', 'task_list', 'task_cancel'}
-    schemas = [s for s in tools.get_all_schemas() if s['function']['name'] not in unsupported]
-    response = agent._chat_with_fallback(tools=schemas)
+    with _heartbeat_pulse(details={'stage': 'model'}):
+        llm, adapter = _create_llm(load_config(), channel=data['channel'])
+        llm.messages = data['messages']
+        agent = Agent(llm, adapter)
+        unsupported = {'session', 'activate_tool_group', 'task_schedule', 'task_list', 'task_cancel'}
+        schemas = [s for s in tools.get_all_schemas() if s['function']['name'] not in unsupported]
+        response = agent._chat_with_fallback(tools=schemas)
     parsed = agent.adapter.parse_response(response)
     return {'messages': agent.llm.messages + [response.choices[0].message.model_dump(exclude_none=True)],
             'calls': [asdict(c) for c in parsed.tool_calls], 'content': parsed.content or ''}
@@ -24,10 +93,20 @@ def decide(data: dict) -> dict:
 async def execute_tool(call: dict) -> str:
     import asyncio
     import json
-    import os
-    import signal
     import sys
     from pathlib import Path
+    previous = _previous_pid(activity.info())
+    if previous is not None:
+        # An earlier attempt already started this tool: kill the orphan we own,
+        # but never rerun a tool whose side effects are unknown.
+        orphan = _is_tool_runner(previous)
+        if orphan:
+            _kill_process_group(previous)
+        raise ApplicationError(
+            f'Tool {call["name"]} already ran as pid {previous} in an earlier attempt '
+            f'({"killed the leftover process" if orphan else "process already gone"}); '
+            'it was not rerun because its side effects are unknown',
+            type=TOOL_UNCERTAIN, non_retryable=True)
     proc = await asyncio.create_subprocess_exec(
         sys.executable, '-m', 'src.durable.tool_runner',
         cwd=str(Path(__file__).resolve().parents[2]),
@@ -35,13 +114,14 @@ async def execute_tool(call: dict) -> str:
         stderr=asyncio.subprocess.DEVNULL, start_new_session=(os.name == 'posix'))
     async def heartbeat():
         while True:
-            activity.heartbeat()
+            activity.heartbeat({'pid': proc.pid})
             await asyncio.sleep(2)
     pulse = asyncio.create_task(heartbeat())
     try:
         output, _ = await proc.communicate(json.dumps(call).encode())
         if proc.returncode:
-            raise RuntimeError('Tool subprocess failed; inspect external state before retry')
+            raise ApplicationError('Tool subprocess failed; inspect external state before retry',
+                                   type=TOOL_UNCERTAIN, non_retryable=True)
         return json.loads(output)['result']
     finally:
         pulse.cancel()

@@ -2,13 +2,29 @@
 import pytest
 pytest.importorskip("temporalio")
 import asyncio
+import os
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from temporalio import activity
+from temporalio import activity, workflow
+from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
-from src.durable.workflow import AgentTaskWorkflow
+from src.durable.workflow import AgentTaskWorkflow, DECIDE_HEARTBEAT_TIMEOUT
+
+
+@workflow.defn
+class PulseProbeWorkflow:
+    """Runs one long blocking sync activity with a short heartbeat timeout."""
+
+    @workflow.run
+    async def run(self) -> str:
+        return await workflow.execute_activity(
+            'pulse_probe', start_to_close_timeout=timedelta(seconds=30),
+            heartbeat_timeout=timedelta(seconds=3),
+            retry_policy=RetryPolicy(maximum_attempts=1))
 
 
 def test_worker_restart_preserves_completed_step():
@@ -80,3 +96,94 @@ def test_cancel_propagates_to_running_activity():
                 with pytest.raises(WorkflowFailureError):
                     await h.result()
     asyncio.run(run())
+
+
+def test_decide_heartbeats_and_retries_after_worker_loss():
+    """A lost worker must be noticed by heartbeat and retried on the next one."""
+    async def run():
+        attempts = []
+        @activity.defn(name='lamix_decide')
+        async def decide(data: dict) -> dict:
+            attempts.append(activity.info().attempt)
+            assert activity.info().heartbeat_timeout == DECIDE_HEARTBEAT_TIMEOUT
+            if len(attempts) == 1:
+                raise RuntimeError('worker went away mid model call')
+            return {'messages': data['messages'], 'calls': [], 'content': 'recovered'}
+        @activity.defn(name='lamix_notify')
+        async def notify(data: dict):
+            pass
+        async with await WorkflowEnvironment.start_local() as env:
+            queue = 'retry-' + uuid.uuid4().hex
+            async with Worker(env.client, task_queue=queue, workflows=[AgentTaskWorkflow],
+                              activities=[decide, notify]):
+                h = await env.client.start_workflow(AgentTaskWorkflow.run,
+                    {'task_id': 'bg_retry', 'messages': [{'role': 'user', 'content': 'x'}],
+                     'platform': 'cli', 'chat_id': 'c'},
+                    id=queue, task_queue=queue)
+                assert await asyncio.wait_for(h.result(), 60) == 'recovered'
+        assert attempts == [1, 2]
+    asyncio.run(run())
+
+
+def test_blocking_sync_activity_keeps_heartbeating():
+    """The real decide activity blocks a pool thread; its pulse must reach the server."""
+    from src.durable.activities import _heartbeat_pulse
+    async def run():
+        @activity.defn(name='pulse_probe')
+        def probe() -> str:
+            with _heartbeat_pulse(interval=0.5, details={'stage': 'blocking'}):
+                time.sleep(6)
+            return 'alive'
+        async with await WorkflowEnvironment.start_local() as env:
+            queue = 'pulse-' + uuid.uuid4().hex
+            async with Worker(env.client, task_queue=queue, workflows=[PulseProbeWorkflow],
+                              activities=[probe],
+                              activity_executor=ThreadPoolExecutor(max_workers=2),
+                              max_heartbeat_throttle_interval=timedelta(milliseconds=100)):
+                h = await env.client.start_workflow(PulseProbeWorkflow.run, id=queue, task_queue=queue)
+                assert await asyncio.wait_for(h.result(), 40) == 'alive'
+    asyncio.run(run())
+
+
+def test_activity_failure_notifies_owner_before_failing():
+    """Silent loss was the reported bug: a failed task must still reach the owner."""
+    async def run():
+        sent = []
+        @activity.defn(name='lamix_decide')
+        async def decide(data: dict) -> dict:
+            raise ApplicationError('model unavailable', non_retryable=True)
+        @activity.defn(name='lamix_notify')
+        async def notify(data: dict):
+            sent.append(data)
+        async with await WorkflowEnvironment.start_local() as env:
+            queue = 'fail-' + uuid.uuid4().hex
+            async with Worker(env.client, task_queue=queue, workflows=[AgentTaskWorkflow],
+                              activities=[decide, notify]):
+                h = await env.client.start_workflow(AgentTaskWorkflow.run,
+                    {'task_id': 'bg_fail', 'messages': [{'role': 'user', 'content': 'x'}],
+                     'platform': 'cli', 'chat_id': 'c'},
+                    id=queue, task_queue=queue)
+                from temporalio.client import WorkflowFailureError
+                with pytest.raises(WorkflowFailureError):
+                    await asyncio.wait_for(h.result(), 60)
+        assert len(sent) == 1
+        assert sent[0]['failed'] is True
+        assert 'bg_fail' in sent[0]['result']
+        assert 'model unavailable' in sent[0]['result']
+    asyncio.run(run())
+
+
+def test_tool_attempt_that_already_ran_is_never_rerun():
+    """The retry guard reads the pid from heartbeat details and refuses a rerun."""
+    from src.durable.activities import _previous_pid, _is_tool_runner
+
+    class FakeInfo:
+        def __init__(self, details):
+            self.heartbeat_details = details
+
+    assert _previous_pid(FakeInfo([{'pid': 4321}])) == 4321
+    assert _previous_pid(FakeInfo([])) is None
+    assert _previous_pid(FakeInfo([{'stage': 'model'}])) is None
+    assert _previous_pid(FakeInfo(None)) is None
+    # This process is pytest, never one of our tool subprocesses.
+    assert not _is_tool_runner(os.getpid())

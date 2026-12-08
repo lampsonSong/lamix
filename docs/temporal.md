@@ -33,20 +33,27 @@ The worker runs inside PlatformManager; ordinary chats and APScheduler are uncha
 
 ## Recovery contract
 
-- Model decisions: at most three Activity attempts, in addition to existing model
-  fallback retries. An unrecorded response may incur another model call.
-- Tools: one attempt. Unknown side effects are not assumed idempotent. A crash or
-  timeout during a tool fails the workflow; inspect real-world state before creating
-  a replacement task. This is not exactly-once execution of external systems.
-- Tool subprocesses heartbeat; cancellation kills the local process group on POSIX.
-  This cannot undo remote operations already submitted or detached remote jobs.
-- Notification: one attempt to avoid duplicate messages. Delivery failure leaves a
-  failed workflow with the answer in its history; it is not silently discarded.
+- Model decisions heartbeat (5s pulse, 30s timeout) and allow up to three Activity
+  attempts, in addition to existing model fallback retries. A worker killed
+  mid-decision is retried on the next worker; an unrecorded response may incur
+  another model call.
+- Tools: a retry happens only when the previous attempt never started a
+  subprocess. The tool pid travels in heartbeat details, so an attempt that already
+  started one kills that leftover process and fails as `ToolSideEffectUncertain`
+  instead of rerunning. This is not exactly-once execution of external systems;
+  inspect real-world state before creating a replacement task.
+- Tool subprocesses heartbeat and kill their own process group when their parent
+  disappears, so a SIGKILLed worker leaves no orphan. Cancellation also kills the
+  local process group on POSIX. Neither can undo remote operations already submitted.
+- Notification: one attempt for the answer, to avoid duplicate messages. A failed
+  workflow additionally sends a best-effort failure notice (three attempts) with
+  the deepest cause; `status.notice_delivered` records whether it went out, and the
+  failure stays in workflow history even when it does not.
 - Model requests already in flight may finish after cancellation; no subsequent tool
   step is scheduled by the cancelled workflow.
-- Fifty decision steps per task, then an explicit failure. Automatic compaction,
-  Continue-As-New, human approval signals, automatic multi-agent delegation, and
-  durable recurring schedules are not part of this first integration.
+- Fifty decision steps per task, then an explicit failure, which also notifies.
+  Automatic compaction, Continue-As-New, human approval signals, automatic
+  multi-agent delegation, and durable recurring schedules are not part of this first integration.
 
 Tools execute in isolated subprocesses. Tools depending on a live in-process session,
 scheduler, or activated tool-group state are not supported by this execution mode.
@@ -57,6 +64,11 @@ limits; do not use this version for unbounded conversations or full-file archive
 
 `pytest tests/test_temporal_workflow.py` starts an ephemeral real Temporal service
 (no model or message sends). It checks workflow-worker replacement without repeating
-a recorded decision, and cancellation reaching a running Activity. Initial execution
-may download the official local test server. These tests do not simulate an OS kill
-in the middle of a non-idempotent external operation.
+a recorded decision, cancellation reaching a running Activity, decide retry with
+heartbeat timeout, a blocking sync activity keeping its heartbeat alive, failure
+notification to the owner, and the tool rerun guard.
+
+Out-of-band check against a real server, with a real `kill -9` of the worker process:
+a task killed during a model decision is retried on the next worker and completes
+with its answer delivered; a task killed during a tool leaves no orphan process, fails
+with `ToolSideEffectUncertain`, and the failure notice still reaches the owner.
