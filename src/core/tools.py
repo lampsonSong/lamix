@@ -11,6 +11,7 @@ from src.tools import shell as shell_tool
 from src.tools import fileops as fileops_tool
 from src.tools import search as search_tool
 from src.tools import session as session_tool
+from src.tools import background as background_tool
 from src.feishu import client as feishu_client
 from src.core import skills_tools
 from src.core.skills_tools import (
@@ -65,6 +66,7 @@ _register(skills_tools.SKILL_SCHEMA, skills_tools.skill)
 _register(skills_tools.SEARCH_PROJECTS_SCHEMA, skills_tools.search_projects)
 _register(skills_tools.INFO_SCHEMA, skills_tools.info)
 _register(session_tool.SESSION_SCHEMA, session_tool.run)
+_register(background_tool.BACKGROUND_SUBMIT_SCHEMA, background_tool.run)
 _register(ARCHIVE_SCHEMA, _archive)
 
 

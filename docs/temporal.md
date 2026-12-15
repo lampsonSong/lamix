@@ -25,7 +25,10 @@ Conversation context and tool results *are* stored in Temporal history, so use a
 trusted local server. This version does not configure cloud credentials or payload
 encryption.
 
-Existing background commands route through Temporal when enabled. Each task has
+Existing background commands route through Temporal when enabled. The assistant can
+also submit a task itself with the `background_submit` tool; it goes through the same
+`Session.submit_background` path as `/background` and is refused inside durable tasks
+(no live session there). Each task has
 separate model-decision, tool, and notification Activities. Restarting the workflow
 worker replays recorded decisions and completed activities rather than rerunning
 the entire agent. Task list/cancel use Temporal instead of the in-memory dictionary.

@@ -26,7 +26,8 @@ def _exit_when_worker_dies(interval: float = 2.0) -> None:
 
 def main():
     call = json.load(sys.stdin)
-    if call['name'] in {'session', 'activate_tool_group', 'task_schedule', 'task_list', 'task_cancel'}:
+    from src.durable import SESSION_ONLY_TOOLS
+    if call['name'] in SESSION_ONLY_TOOLS:
         raise ValueError('Tool requires a live Lamix session and is unavailable in durable tasks')
     if os.name == 'posix' and os.getpgrp() == os.getpid():
         # Only lead our own group (start_new_session), so killing it cannot hit the worker.

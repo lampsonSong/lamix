@@ -214,18 +214,28 @@ class Session(SessionCommandsMixin):
             chat_id=self._current_chat_id,
         )
 
-    def _handle_background(self, prompt: str) -> HandleResult:
-        """处理 /background 命令：启动后台任务。"""
+    def submit_background(self, prompt: str, description: str = "") -> str:
+        """提交后台任务并返回 task_id。
+
+        /background 命令与 background_submit 工具共用的唯一提交路径：从当前 session 取上下文快照，
+        交给 BackgroundTaskManager.start()（Temporal 启用时落 workflow，否则线程模式）。
+        description 只用于 /tasks 展示。
+        """
         from src.platforms.manager import PlatformManager
         snapshot = self._snapshot_context()
         mgr = PlatformManager.instance()
-        task_id = mgr._background_mgr.start(
+        return mgr._background_mgr.start(
             prompt=prompt,
             platform=self.channel,
             chat_id=self._current_chat_id,
             thread_id=None,
             snapshot=snapshot,
+            description=description,
         )
+
+    def _handle_background(self, prompt: str) -> HandleResult:
+        """处理 /background 命令：启动后台任务。"""
+        task_id = self.submit_background(prompt)
         preview = prompt[:60] + ("..." if len(prompt) > 60 else "")
         reply = (
             f"🔄 后台任务已启动\n"
@@ -356,6 +366,9 @@ class Session(SessionCommandsMixin):
         # 记录用户最后活跃日期，归档逻辑依赖此日期而非 date.today()
         from src.core.self_audit import touch_last_active_date
         touch_last_active_date()
+        # 「当前 session」= 正在处理这条输入的 session（多渠道并存时，session 工具 / background_submit 按此找发起方）
+        from src.tools import session as session_tool
+        session_tool.set_current_session(self)
         if user_input.startswith("/"):
             result = self._handle_command(user_input)
             if result is not None:

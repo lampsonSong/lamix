@@ -39,6 +39,9 @@ class BackgroundTaskManager:
 
     def __init__(self) -> None:
         self._tasks: dict[str, BackgroundTask] = {}
+        # task_id → 提交时给的一句话说明（background_submit 的 description），只用于 /tasks 展示；
+        # Temporal 模式下服务端列表拿不到 prompt，这是列表能显示可读名字的唯一来源
+        self._descriptions: dict[str, str] = {}
         self._lock = threading.Lock()
         self.temporal = None
         self.temporal_loop = None
@@ -56,9 +59,17 @@ class BackgroundTaskManager:
         chat_id: str,
         thread_id: str | None,
         snapshot: ContextSnapshot,
+        description: str = "",
     ) -> str:
-        """启动后台任务，返回 task_id。"""
+        """启动后台任务，返回 task_id。
+
+        /background 命令与 background_submit 工具都走这一个入口。description 是可选的一句话说明，
+        只进 /tasks 列表，不进模型上下文。
+        """
         task_id = f"bg_{datetime.now().strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}"
+        if description:
+            with self._lock:
+                self._descriptions[task_id] = description
         if self.temporal is not None:
             messages = [{"role": "system", "content": snapshot.system_prompt}]
             # Preserve background context as data, without orphaned tool calls.
@@ -96,14 +107,23 @@ class BackgroundTaskManager:
             return True
 
     def list(self) -> list[dict]:
-        """查看运行中的任务。"""
+        """查看运行中的任务。带 description 的任务在 prompt 位显示 description。"""
         if self.temporal is not None:
-            return self._temporal_call(self.temporal.list())
+            rows = self._temporal_call(self.temporal.list())
+            with self._lock:
+                for row in rows:
+                    row["prompt"] = self._descriptions.get(row["task_id"], "")
+                # 服务端列表最多 50 条；不满说明是全量，顺手丢掉已不在列表里的说明，避免长期运行无限增长
+                if len(rows) < 50:
+                    live = {row["task_id"] for row in rows}
+                    self._descriptions = {k: v for k, v in self._descriptions.items() if k in live}
+            return rows
         with self._lock:
             return [
                 {
                     "task_id": t.task_id,
-                    "prompt": t.prompt[:60] + ("..." if len(t.prompt) > 60 else ""),
+                    "prompt": self._descriptions.get(t.task_id)
+                    or t.prompt[:60] + ("..." if len(t.prompt) > 60 else ""),
                     "status": t.status,
                     "channel": t.platform,
                 }
@@ -125,6 +145,7 @@ class BackgroundTaskManager:
     def _remove(self, task_id: str) -> None:
         with self._lock:
             self._tasks.pop(task_id, None)
+            self._descriptions.pop(task_id, None)
 
 
 class BackgroundTask:

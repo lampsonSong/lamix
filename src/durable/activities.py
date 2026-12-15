@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from src.durable import SESSION_ONLY_TOOLS
+
 # Rerunning a tool whose previous attempt already ran can duplicate external effects.
 TOOL_UNCERTAIN = 'ToolSideEffectUncertain'
 
@@ -81,7 +83,7 @@ def decide(data: dict) -> dict:
         llm, adapter = _create_llm(load_config(), channel=data['channel'])
         llm.messages = data['messages']
         agent = Agent(llm, adapter)
-        unsupported = {'session', 'activate_tool_group', 'task_schedule', 'task_list', 'task_cancel'}
+        unsupported = SESSION_ONLY_TOOLS
         schemas = [s for s in tools.get_all_schemas() if s['function']['name'] not in unsupported]
         response = agent._chat_with_fallback(tools=schemas)
     parsed = agent.adapter.parse_response(response)
