@@ -35,18 +35,54 @@ def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
+def _in_virtualenv() -> bool:
+    """当前解释器是否运行在虚拟环境里。"""
+    return sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+
+
+def repo_venv_python() -> str | None:
+    """返回仓库自带 .venv 的解释器路径；仓库没有 .venv 时返回 None。"""
+    root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        root / ".venv" / "bin" / "python",
+        root / ".venv" / "Scripts" / "python.exe",
+    ):
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def source_python() -> str:
+    """源码模式下应使用的解释器。
+
+    历史事故：/opt/homebrew/bin/lamix 这类包装脚本的 shebang 指向系统 python，
+    于是 sys.executable 是系统 python；watchdog / daemon 子进程跟着用系统 python
+    启动，拿不到 .venv 里的依赖（temporalio 等）→ daemon 启动即 ImportError 崩溃
+    → watchdog 每 20 秒重启一次 → 飞书彻底不回复。
+
+    规则：当前解释器本身在虚拟环境里 → 用它；否则仓库有 .venv → 用 .venv 的
+    解释器；都没有 → 退回 sys.executable。
+    """
+    if _in_virtualenv():
+        return sys.executable
+    venv_python = repo_venv_python()
+    if venv_python:
+        return venv_python
+    return sys.executable
+
+
 def daemon_launch_cmd() -> list[str]:
     """返回用于以子进程方式启动 daemon 的 argv。"""
     if is_frozen():
         return [sys.executable, "gateway", "daemon-run"]
-    return [sys.executable, "-m", "src.daemon"]
+    return [source_python(), "-m", "src.daemon"]
 
 
 def watchdog_launch_cmd() -> list[str]:
     """返回用于以子进程方式启动 watchdog 的 argv。"""
     if is_frozen():
         return [sys.executable, "gateway", "watchdog-run"]
-    return [sys.executable, "-m", "src.watchdog"]
+    return [source_python(), "-m", "src.watchdog"]
 
 
 def safe_mode_launch_cmd(safe_mode_script: str | None = None) -> list[str]:
@@ -62,7 +98,7 @@ def safe_mode_launch_cmd(safe_mode_script: str | None = None) -> list[str]:
         # 源码模式下 safe_mode.py 就在 src/ 目录
         from pathlib import Path as _P
         safe_mode_script = str(_P(__file__).resolve().parent.parent / "safe_mode.py")
-    return [sys.executable, safe_mode_script]
+    return [source_python(), safe_mode_script]
 
 
 # ── PID/锁文件的身份校验 ─────────────────────────────────────────────

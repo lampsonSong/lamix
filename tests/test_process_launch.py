@@ -28,8 +28,9 @@ class TestLaunchCmd:
     def test_daemon_cmd_source_mode(self):
         """源码环境应返回 python -m src.daemon"""
         with mock.patch.object(pl, "is_frozen", return_value=False):
-            with mock.patch.object(pl.sys, "executable", "/usr/bin/python"):
-                cmd = pl.daemon_launch_cmd()
+            with mock.patch.object(pl, "_in_virtualenv", return_value=True):
+                with mock.patch.object(pl.sys, "executable", "/usr/bin/python"):
+                    cmd = pl.daemon_launch_cmd()
         assert cmd == ["/usr/bin/python", "-m", "src.daemon"]
 
     def test_daemon_cmd_frozen_mode(self):
@@ -50,8 +51,9 @@ class TestLaunchCmd:
 
     def test_watchdog_cmd_source_mode(self):
         with mock.patch.object(pl, "is_frozen", return_value=False):
-            with mock.patch.object(pl.sys, "executable", "/usr/bin/python"):
-                cmd = pl.watchdog_launch_cmd()
+            with mock.patch.object(pl, "_in_virtualenv", return_value=True):
+                with mock.patch.object(pl.sys, "executable", "/usr/bin/python"):
+                    cmd = pl.watchdog_launch_cmd()
         assert cmd == ["/usr/bin/python", "-m", "src.watchdog"]
 
     def test_watchdog_cmd_frozen_mode(self):
@@ -68,6 +70,36 @@ class TestLaunchCmd:
         ]
         assert "-m" not in cmd
         assert "src.watchdog" not in cmd
+
+
+class TestSourcePython:
+    """源码模式解释器选择：系统 python 启动时必须改用仓库 .venv。
+
+    历史事故：/opt/homebrew/bin/lamix 的 shebang 指向系统 python → 子进程用系统
+    python 启动 → 拿不到 .venv 里的 temporalio → daemon 启动即崩 → 飞书不回复。
+    """
+
+    def test_repo_venv_python_exists(self):
+        assert pl.repo_venv_python(), "仓库应存在 .venv 解释器"
+
+    def test_system_python_falls_back_to_repo_venv(self):
+        venv_python = pl.repo_venv_python()
+        with mock.patch.object(pl, "_in_virtualenv", return_value=False):
+            with mock.patch.object(pl.sys, "executable", "/opt/homebrew/bin/python3.15"):
+                assert pl.source_python() == venv_python
+                assert pl.daemon_launch_cmd()[0] == venv_python
+                assert pl.watchdog_launch_cmd()[0] == venv_python
+
+    def test_current_venv_is_kept(self):
+        with mock.patch.object(pl, "_in_virtualenv", return_value=True):
+            with mock.patch.object(pl.sys, "executable", "/Users/x/.venv/bin/python"):
+                assert pl.source_python() == "/Users/x/.venv/bin/python"
+
+    def test_fallback_to_sys_executable_without_repo_venv(self):
+        with mock.patch.object(pl, "_in_virtualenv", return_value=False):
+            with mock.patch.object(pl, "repo_venv_python", return_value=None):
+                with mock.patch.object(pl.sys, "executable", "/usr/bin/python"):
+                    assert pl.source_python() == "/usr/bin/python"
 
     def test_safe_mode_cmd_source_mode(self):
         """源码环境：safe_mode.py 路径作为参数传给 python"""

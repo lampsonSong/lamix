@@ -64,6 +64,32 @@ class PlatformManager:
             reaction_id=msg.reaction_id,
         )
 
+    async def _start_temporal(self, temporal_cfg: dict) -> None:
+        """启动 Temporal runtime（后台任务持久化）。
+
+        Temporal 是可选依赖（uv sync --extra temporal）。缺包、或 Temporal 服务端
+        连不上时只能降级，绝不能把整个 daemon 带走。
+
+        历史事故：temporalio 没装进当前解释器 → 这里直接 ImportError 抛出 →
+        daemon 启动即死 → watchdog 每 20 秒重启一次 → 飞书彻底不回复。
+        """
+        try:
+            from src.durable.runtime import TemporalRuntime
+            runtime = TemporalRuntime(temporal_cfg)
+            await runtime.start()
+        except ImportError as exc:
+            logger.warning(
+                "[manager] Temporal 未安装，后台任务降级为内存模式"
+                f"（{exc}）；安装方式：uv sync --extra temporal"
+            )
+        except Exception as exc:
+            logger.error(
+                f"[manager] Temporal 启动失败，后台任务降级为内存模式：{exc}"
+            )
+        else:
+            self._background_mgr.temporal = runtime
+            self._background_mgr.temporal_loop = self._loop
+
     async def run(self) -> None:
         """主事件循环：启动所有 adapter，处理信号，保持运行。"""
         self._running = True
@@ -82,11 +108,7 @@ class PlatformManager:
 
         temporal_cfg = self._config.get("temporal", {})
         if temporal_cfg.get("enabled", False):
-            from src.durable.runtime import TemporalRuntime
-            runtime = TemporalRuntime(temporal_cfg)
-            await runtime.start()
-            self._background_mgr.temporal = runtime
-            self._background_mgr.temporal_loop = self._loop
+            await self._start_temporal(temporal_cfg)
 
         # 信号处理
         loop = asyncio.get_running_loop()
