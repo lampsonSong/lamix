@@ -187,3 +187,72 @@ def test_tool_attempt_that_already_ran_is_never_rerun():
     assert _previous_pid(FakeInfo(None)) is None
     # This process is pytest, never one of our tool subprocesses.
     assert not _is_tool_runner(os.getpid())
+
+
+def test_step_limit_delivers_progress_report_instead_of_bare_failure():
+    """A task that polls until the step budget runs out must still hand over what it learned."""
+    async def run():
+        sent, seen = [], []
+
+        @activity.defn(name='lamix_decide')
+        async def decide(data: dict) -> dict:
+            seen.append(data)
+            if data.get('final'):
+                return {'messages': data['messages'], 'calls': [], 'content': '进度：挖掘完成，重训完成'}
+            # Never finishes on its own, like a task polling a long job.
+            return {'messages': data['messages'], 'content': '',
+                    'calls': [{'id': f'c{len(seen)}', 'name': 'poll', 'raw_arguments': '{}'}]}
+
+        @activity.defn(name='lamix_tool')
+        async def tool(call: dict) -> str:
+            return 'still running'
+
+        @activity.defn(name='lamix_notify')
+        async def notify(data: dict):
+            sent.append(data)
+
+        async with await WorkflowEnvironment.start_local() as env:
+            queue = 'limit-' + uuid.uuid4().hex
+            async with Worker(env.client, task_queue=queue, workflows=[AgentTaskWorkflow],
+                              activities=[decide, tool, notify]):
+                h = await env.client.start_workflow(AgentTaskWorkflow.run,
+                    {'task_id': 'bg_limit', 'max_steps': 4,
+                     'messages': [{'role': 'user', 'content': 'poll the job'}],
+                     'platform': 'cli', 'chat_id': 'c'},
+                    id=queue, task_queue=queue)
+                from temporalio.client import WorkflowFailureError
+                with pytest.raises(WorkflowFailureError):
+                    await asyncio.wait_for(h.result(), 60)
+        assert len(sent) == 1                        # one report, no second failure notice
+        assert 'failed' not in sent[0]
+        assert '未完成' in sent[0]['result'] and '挖掘完成' in sent[0]['result']
+        finals = [d for d in seen if d.get('final')]
+        assert len(seen) == 5 and len(finals) == 1   # 4 polling steps, then one report
+        assert finals[0]['messages'][0]['content'] == 'poll the job'
+        for d in seen:
+            if d.get('final'):
+                continue
+            nudges = [m for m in d['messages'] if '步数上限' in (m.get('content') or '')]
+            assert len(nudges) == 1                  # injected once, never stacked per step
+    asyncio.run(run())
+
+
+def test_wrap_up_context_keeps_only_paired_tool_calls():
+    from src.durable.workflow import _wrap_up_context
+    head = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'task'}]
+    orphan = {'role': 'tool', 'tool_call_id': 'gone', 'content': 'x'}
+    partial = {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'a'}, {'id': 'b'}]}
+    result_a = {'role': 'tool', 'tool_call_id': 'a', 'content': 'x'}
+    paired = {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c'}]}
+    result_c = {'role': 'tool', 'tool_call_id': 'c', 'content': 'x'}
+    assert _wrap_up_context(head + [orphan, partial, result_a]) == head
+    assert _wrap_up_context(head + [orphan, paired, result_c]) == head + [paired, result_c]
+
+
+def test_final_decision_offers_no_tools():
+    """The wrap-up report must not be able to call tools."""
+    from src.durable import SESSION_ONLY_TOOLS
+    from src.durable.activities import _schemas
+    assert _schemas(True) is None
+    names = {s['function']['name'] for s in _schemas(False)}
+    assert names and not (names & set(SESSION_ONLY_TOOLS))

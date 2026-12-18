@@ -54,9 +54,14 @@ The worker runs inside PlatformManager; ordinary chats and APScheduler are uncha
   failure stays in workflow history even when it does not.
 - Model requests already in flight may finish after cancellation; no subsequent tool
   step is scheduled by the cancelled workflow.
-- Fifty decision steps per task, then an explicit failure, which also notifies.
-  Automatic compaction, Continue-As-New, human approval signals, automatic
-  multi-agent delegation, and durable recurring schedules are not part of this first integration.
+- Step budget: 200 decision steps per task by default (`task['max_steps']` overrides).
+  Six steps before the limit the agent is told to stop starting long work and report.
+  At the limit one tool-less decision writes a progress report, which is delivered
+  as the only notice; the workflow then still ends as Failed. A report that cannot
+  be written falls back to the ordinary failure notice. A task that polls a long job
+  for hours should not rely on this budget alone: history grows with every tool
+  result, so automatic compaction, Continue-As-New, human approval signals, automatic
+  multi-agent delegation, and durable recurring schedules remain out of scope.
 
 Tools execute in isolated subprocesses. Tools depending on a live in-process session,
 scheduler, or activated tool-group state are not supported by this execution mode.

@@ -72,20 +72,25 @@ def _kill_process_group(pid: int) -> None:
         pass
 
 
+def _schemas(final: bool = False):
+    """Tool schemas for one decision. The wrap-up report (step budget exhausted) gets none."""
+    if final:
+        return None
+    from src.core import tools
+    return [s for s in tools.get_all_schemas() if s['function']['name'] not in SESSION_ONLY_TOOLS]
+
+
 @activity.defn(name='lamix_decide')
 def decide(data: dict) -> dict:
     from src.core.config import load_config
     from src.core.session import _create_llm
     from src.core.agent import Agent
-    from src.core import tools
     from dataclasses import asdict
     with _heartbeat_pulse(details={'stage': 'model'}):
         llm, adapter = _create_llm(load_config(), channel=data['channel'])
         llm.messages = data['messages']
         agent = Agent(llm, adapter)
-        unsupported = SESSION_ONLY_TOOLS
-        schemas = [s for s in tools.get_all_schemas() if s['function']['name'] not in unsupported]
-        response = agent._chat_with_fallback(tools=schemas)
+        response = agent._chat_with_fallback(tools=_schemas(bool(data.get('final'))))
     parsed = agent.adapter.parse_response(response)
     return {'messages': agent.llm.messages + [response.choices[0].message.model_dump(exclude_none=True)],
             'calls': [asdict(c) for c in parsed.tool_calls], 'content': parsed.content or ''}
