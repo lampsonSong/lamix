@@ -362,3 +362,50 @@ class TestAgentChatWithFallbackChain:
 
         assert fb_adapter.chat.call_count == 0
         assert sleep.call_count == 0
+
+
+class TestSanitizeToolMessageOrder:
+    """2026-12-29：tool result 必须紧跟它的 tool_call、顺序一致（MiniMax 400 2013），占位 result 不能再 append 到末尾。"""
+
+    @staticmethod
+    def _call(tid):
+        return {"role": "assistant", "content": "", "tool_calls": [{"id": tid, "type": "function", "function": {"name": "x", "arguments": "{}"}}]}
+
+    @staticmethod
+    def _res(tid, text="ok"):
+        return {"role": "tool", "tool_call_id": tid, "content": text}
+
+    def test_valid_sequence_untouched(self):
+        agent, llm, _ = _make_agent()
+        llm.messages = [{"role": "user", "content": "u"}, self._call("a"), self._res("a"), {"role": "assistant", "content": "done"}]
+        agent._sanitize_tool_messages()
+        assert [m.get("tool_call_id") for m in llm.messages if m["role"] == "tool"] == ["a"]
+        assert llm.messages[2]["role"] == "tool"
+
+    def test_missing_result_inserted_right_after_call(self):
+        agent, llm, _ = _make_agent()
+        llm.messages = [{"role": "user", "content": "u"}, self._call("a"), {"role": "assistant", "content": "next"}, self._call("b"), self._res("b")]
+        agent._sanitize_tool_messages()
+        roles = [(m["role"], m.get("tool_call_id")) for m in llm.messages]
+        assert roles == [("user", None), ("assistant", None), ("tool", "a"), ("assistant", None), ("assistant", None), ("tool", "b")], roles
+
+    def test_result_out_of_order_is_moved(self):
+        agent, llm, _ = _make_agent()
+        # a 的 result 被夹在别的消息后面
+        llm.messages = [self._call("a"), {"role": "user", "content": "插话"}, self._res("a")]
+        agent._sanitize_tool_messages()
+        assert [m["role"] for m in llm.messages] == ["assistant", "tool", "user"]
+        assert llm.messages[1]["tool_call_id"] == "a"
+
+    def test_orphan_result_removed_and_order_kept(self):
+        agent, llm, _ = _make_agent()
+        llm.messages = [self._res("zzz"), self._call("a"), self._res("a")]
+        agent._sanitize_tool_messages()
+        assert [m.get("tool_call_id") for m in llm.messages if m["role"] == "tool"] == ["a"]
+
+    def test_multi_call_results_follow_call_order(self):
+        agent, llm, _ = _make_agent()
+        llm.messages = [self._call("a"), self._call("b"), self._res("b"), self._res("a")]
+        agent._sanitize_tool_messages()
+        seq = [(m["role"], m.get("tool_call_id")) for m in llm.messages if m["role"] != "user"]
+        assert seq == [("assistant", None), ("tool", "a"), ("assistant", None), ("tool", "b")], seq

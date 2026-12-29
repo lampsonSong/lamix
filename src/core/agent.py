@@ -247,62 +247,89 @@ class Agent:
         return diff_vendor + same_vendor
 
     def _sanitize_tool_messages(self) -> None:
-        """清理 messages 中所有不完整的 tool 调用序列。
+        """清理 / 规范化 messages 中所有不完整的 tool 调用序列（2026-12-29：MiniMax 400「tool call result does not follow tool call (2013)」）。
 
-        遍历整个 messages 列表，找出所有 assistant 消息的 tool_calls，
-        验证每个 tool_call 都有对应 ID 的 tool_result。
-        如果某个 tool_call 没有对应 result，补上错误占位 result。
-        这确保发给任何 LLM 的 messages 都是完整干净的。
+        原来只比 tool_call_id 的**集合**（缺的把占位 result append 到末尾、孤立的删掉），不检查**位置**。
+        于是「assistant(tool_calls) 和它的 tool result 之间夹了别的消息」或「占位 result 被追加到末尾」时，
+        集合配对没问题、位置是错的 —— GLM 容忍，MiniMax 直接 400 2013，fallback 因此进 fatal_models，
+        主模型又在限额时整条链就报「所有模型均调用失败」。
+
+        现在按位置规范化：每个 assistant(tool_calls) 之后**紧跟**它的 tool result（顺序与 tool_calls 一致）；
+        缺失的 result 就地补占位；孤立的 tool 消息删除；其余消息保持原相对顺序。
         """
         msgs = self.llm.messages
         if not msgs:
             return
 
-        # 建立所有 tool_call_id 的集合
-        tool_call_ids: set[str] = set()
-        # 建立所有已有 tool_result 的 tool_call_id 集合
-        result_ids: set[str] = set()
+        blocks: list[tuple[int, list[str]]] = []          # (assistant 在 msgs 里的下标, tool_call_ids)
+        for i, m in enumerate(msgs):
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                ids = [tc.get("id") or "" for tc in m["tool_calls"] if tc.get("id")]
+                if ids:
+                    blocks.append((i, ids))
+        owner = {tid: b for b, (_, ids) in enumerate(blocks) for tid in ids}
 
-        for msg in msgs:
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                for tc in msg.get("tool_calls", []):
-                    tc_id = tc.get("id") or ""
-                    if tc_id:
-                        tool_call_ids.add(tc_id)
-            elif msg.get("role") == "tool":
-                result_ids.add(msg.get("tool_call_id") or "")
-
-        # 找出缺失的 tool_call_id（有 call 无 result）
-        missing_ids = tool_call_ids - result_ids
-        # 找出孤立的 tool 消息（有 result 无对应的 assistant(tool_calls)）
-        orphan_ids = result_ids - tool_call_ids
-
-        if not missing_ids and not orphan_ids:
-            logger.info(f"[_sanitize_tool_messages] 无需清理（tool_call_ids={tool_call_ids}, result_ids={result_ids}）")
+        # 先判断是否需要动：位置正确（每个块后面紧跟它的 result、顺序一致）就原样返回
+        need_fix = False
+        expected: list[str] = []
+        for m in msgs:
+            role = m.get("role")
+            if role == "assistant" and m.get("tool_calls"):
+                if expected:
+                    need_fix = True      # 上一个块的结果没给全
+                    break
+                expected = [tc.get("id") or "" for tc in m["tool_calls"] if tc.get("id")]
+            elif role == "tool":
+                tid = m.get("tool_call_id") or ""
+                if tid in expected:
+                    expected.remove(tid)
+                elif tid in owner and tid not in [e for e in expected]:
+                    need_fix = True      # result 不在它 tool_call 之后（错位 / 重复）
+                    break
+                else:
+                    need_fix = True      # 孤立 result
+                    break
+            else:
+                if expected:
+                    need_fix = True      # 块和它的 result 之间夹了别的消息
+                    break
+        if expected and not need_fix:
+            need_fix = True              # 最后一块缺 result
+        if not need_fix:
             return
 
-        # 为每个缺失的 ID 追加错误占位 result
-        for tc_id in missing_ids:
-            msgs.append({
-                "role": "tool",
-                "tool_call_id": tc_id,
-                "content": "[错误] 工具执行失败或被中断，结果未获取",
-            })
-
-        logger.info(f"[_sanitize_tool_messages] 补全了 {len(missing_ids)} 个缺失的 tool_result，IDs: {missing_ids}")
-
-        # 删除孤立的 tool 消息（没有对应 assistant(tool_calls) 的）
-        if orphan_ids:
-            before = len(msgs)
-            self.llm.messages = [m for m in msgs if not (m.get("role") == "tool" and (m.get("tool_call_id") or "") in orphan_ids)]
-            removed = before - len(self.llm.messages)
-            logger.info(f"[_sanitize_tool_messages] 删除了 {removed} 条孤立 tool 消息（无对应 assistant(tool_calls)），IDs: {orphan_ids}")
-
-        logger.info(f"[_sanitize_tool_messages] 消息列表状态：")
-        for i, m in enumerate(msgs):
-            if m.get("role") in ("assistant", "tool", "user"):
-                tc_ids = [tc.get("id") for tc in m.get("tool_calls", [])]
-                logger.info(f"  [{i}] role={m.get('role')}, tool_calls={tc_ids}, tool_call_id={m.get('tool_call_id')}")
+        # 重建：非 tool 消息保持顺序，每个 assistant(tool_calls) 后紧跟其 result（缺的补占位）
+        results: dict[int, dict[str, dict]] = {b: {} for b in range(len(blocks))}
+        orphans = 0
+        for m in msgs:
+            if m.get("role") == "tool":
+                tid = m.get("tool_call_id") or ""
+                b = owner.get(tid)
+                if b is None:
+                    orphans += 1
+                else:
+                    results[b][tid] = m
+        block_at = {idx: b for b, (idx, _) in enumerate(blocks)}
+        out: list[dict] = []
+        filled = 0
+        for idx, m in enumerate(msgs):
+            if m.get("role") == "tool":
+                continue
+            out.append(m)
+            b = block_at.get(idx)
+            if b is None:
+                continue
+            for tid in blocks[b][1]:
+                r = results[b].get(tid)
+                if r is None:
+                    r = {"role": "tool", "tool_call_id": tid, "content": "[错误] 工具执行失败或被中断，结果未获取"}
+                    filled += 1
+                out.append(r)
+        self.llm.messages = out
+        logger.warning(
+            f"[_sanitize_tool_messages] 规范化 tool 序列：就地补全 {filled} 个缺失 tool_result、删除 {orphans} 条孤立 tool 消息、"
+            f"修正位置错乱（messages {len(msgs)} → {len(out)}）"
+        )
 
     def _chat_with_fallback(self, tools=None):
         """从主模型开始，失败时 fallback；fallback 成功后缓存 10 分钟。
@@ -438,6 +465,7 @@ class Agent:
 
             # 3. 依次试 fallback，统一 90s 超时（复杂 prompt 需要更长推理时间）
             FALLBACK_TIMEOUT = 90
+            order_retried = False   # 每个 _chat_with_fallback 最多做一次「顺序规范化后重试」
             for fb_llm, fb_adapter in ordered:
                 if fb_llm.model in fatal_models:
                     continue
@@ -446,7 +474,18 @@ class Agent:
                 try:
                     fb_llm.messages = list(self.llm.messages)
                     _fb_start = _session_store._now_ms()
-                    result = fb_adapter.chat(fb_llm.messages, tools=tools, timeout=FALLBACK_TIMEOUT)
+                    try:
+                        result = fb_adapter.chat(fb_llm.messages, tools=tools, timeout=FALLBACK_TIMEOUT)
+                    except LLMFatalError as _e2013:
+                        # 400「tool call result does not follow tool call」是 messages 顺序问题，不是模型不可用：
+                        # 规范化一次再试（2026-12-29 实测：直接 fatal 会让 fallback 进黑名单，主模型限额时整条链失败）
+                        if "tool_call" not in str(_e2013) or order_retried:
+                            raise
+                        order_retried = True
+                        self._sanitize_tool_messages()
+                        fb_llm.messages = list(self.llm.messages)
+                        logger.warning(f"fallback {fb_llm.model} 报 tool_call 顺序错误，规范化 messages 后重试一次: {str(_e2013)[:120]}")
+                        result = fb_adapter.chat(fb_llm.messages, tools=tools, timeout=FALLBACK_TIMEOUT)
                     _fb_end = _session_store._now_ms()
                     self._on_model_switch(f"已切换到 {fb_llm.model}")
                     # 写 llm_call trace（fallback 成功）
