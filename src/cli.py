@@ -44,6 +44,7 @@ from src.core.process_launch import (
     pid_role,
     process_exists as _proc_exists,
     read_pid_record,
+    source_python,
     watchdog_launch_cmd,
     write_pid_record,
 )
@@ -602,9 +603,61 @@ def _unload_launchd_if_needed() -> None:
         pass
 
 
-def gateway_stop() -> None:
-    """lamix gateway stop: 停止 daemon + watchdog。"""
+def _running_background_tasks() -> list[str]:
+    """Temporal 里 RUNNING 的后台任务 id；查不到一律按「没有」。"""
+    import importlib.util
+    if importlib.util.find_spec("temporalio") is not None:
+        try:
+            from src.durable.running import running_task_ids
+            return list(running_task_ids())
+        except ImportError:
+            pass
+    # 当前解释器没有 temporalio（/opt/homebrew/bin/lamix 的 shebang 是系统 python；running_task_ids
+    # 遇到缺依赖会按「没有」返回空，不能用它判断）→ 借仓库 .venv 起子进程再查一次
+    py = source_python()
+    if not py or py == sys.executable:
+        return []
+    try:
+        import json
+        import subprocess
+        r = subprocess.run(
+            [py, "-c", "import json; from src.durable.running import running_task_ids; "
+                       "print(json.dumps(running_task_ids()))"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True, text=True, timeout=20,
+        )
+        return json.loads(r.stdout.strip() or "[]") if r.returncode == 0 else []
+    except Exception as e:
+        print_warning(f"查询后台任务失败（视为没有）：{e}")
+        return []
+
+
+def _guard_running_background_tasks(action: str, force: bool) -> None:
+    """有后台任务在跑时拒绝 stop / restart（--force 豁免）。
+
+    历史事故（2026-12-30）：为启用看板 hooks 做 `lamix gateway restart`，正撞上后台调研
+    任务在跑一条 shell 工具；worker 只等 5s 就取消活动，新 daemon 接手后
+    ToolSideEffectUncertain（副作用不明不重跑）→ 任务直接失败，10 分钟调研白跑。
+    """
+    if force:
+        return
+    running = _running_background_tasks()
+    if not running:
+        return
+    print_error(f"有 {len(running)} 个后台任务正在跑，{action} 会把它们打断：")
+    for task_id in running:
+        print_error(f"  - {task_id}")
+    print_error("Temporal 不会重跑副作用不明的工具，这些任务会直接失败。"
+                "等它们跑完再操作；确实要打断加 --force。")
+    sys.exit(2)
+
+
+def gateway_stop(force: bool = False, guard: bool = True) -> None:
+    """lamix gateway stop: 停止 daemon + watchdog（有后台任务在跑时拒绝，除非 --force）。"""
     import subprocess, signal, time
+
+    if guard:
+        _guard_running_background_tasks("stop", force)
 
     log_dir = Path.home() / ".lamix" / "logs"
 
@@ -671,13 +724,15 @@ def gateway_stop() -> None:
     print_success("Lamix 已停止。")
 
 
-def gateway_restart() -> None:
-    """lamix gateway restart: 停止后再启动 daemon + watchdog。"""
+def gateway_restart(force: bool = False) -> None:
+    """lamix gateway restart: 停止后再启动 daemon + watchdog（有后台任务在跑时拒绝，除非 --force）。"""
     import time
 
-    # 先停止
+    _guard_running_background_tasks("restart", force)
+
+    # 先停止（守卫已做过，不重复查）
     print_info("正在停止 Lamix...")
-    gateway_stop()
+    gateway_stop(guard=False)
 
     # 等待进程完全退出
     print_info("等待进程退出...")
@@ -1048,7 +1103,11 @@ def _build_parser() -> argparse.ArgumentParser:
     gateway_sub = gateway_parser.add_subparsers(dest="gateway_action", title="gateway 子命令")
     start_parser = gateway_sub.add_parser("start", help="启动 watchdog + daemon")
     stop_parser = gateway_sub.add_parser("stop", help="停止 daemon + watchdog")
+    stop_parser.add_argument("--force", action="store_true",
+                             help="有后台任务在跑也停止（会把它们打断）")
     restart_parser = gateway_sub.add_parser("restart", help="重启 daemon + watchdog")
+    restart_parser.add_argument("--force", action="store_true",
+                                help="有后台任务在跑也重启（会把它们打断）")
     # 内部子命令：frozen 环境下 watchdog/self 拉起 daemon 时使用
     # （源码环境走 python -m src.daemon / src.watchdog，无需这里）
     daemon_run_parser = gateway_sub.add_parser(
@@ -1166,9 +1225,9 @@ def main() -> None:
         if action == "start":
             gateway_start()
         elif action == "stop":
-            gateway_stop()
+            gateway_stop(force=getattr(args, "force", False))
         elif action == "restart":
-            gateway_restart()
+            gateway_restart(force=getattr(args, "force", False))
         elif action == "daemon-run":
             # frozen 环境下 watchdog/CLI 通过此内部子命令拉起 daemon 前台运行
             from src.daemon import main as _daemon_main
