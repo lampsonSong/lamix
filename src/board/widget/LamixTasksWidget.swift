@@ -281,6 +281,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.contentView = hosting
         panel.identifier = NSUserInterfaceItemIdentifier("LamixTaskWidget")
         restorePosition()
+        ensureOnScreen()   // 上次存在外接屏上的坐标，开机没接外接屏时不能留在屏幕外
+        // 拔 / 接外接屏、改分辨率：窗口中心不在任何屏幕上就挪回主屏（伙伴 12-30：只在外接屏上能看到，拔掉就没了）
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.ensureOnScreen() }
+        }
         model.refresh()
         fit()
         if model.lamixAlive { panel.orderFrontRegardless() }
@@ -306,6 +311,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrame(f, display: true)
         panel.contentView?.frame = NSRect(origin: .zero, size: f.size)
         if model.lamixAlive { panel.orderFrontRegardless() } else { panel.orderOut(nil) }   // lamix 没在跑 → 不显示
+    }
+
+    /// 窗口中心不在任何屏幕上（外接屏拔掉、分辨率变化）→ 挪到主屏右上角并记住新位置
+    func ensureOnScreen() {
+        guard panel != nil else { return }
+        let f = panel.frame
+        let mid = NSPoint(x: f.midX, y: f.midY)
+        if NSScreen.screens.contains(where: { $0.frame.contains(mid) }) { return }
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let o = NSPoint(x: screen.maxX - f.width - 16, y: screen.maxY - 260)
+        panel.setFrameOrigin(o)
+        UserDefaults.standard.set(Double(o.x), forKey: "originX")
+        UserDefaults.standard.set(Double(o.y), forKey: "originY")
     }
 
     private func restorePosition() {
