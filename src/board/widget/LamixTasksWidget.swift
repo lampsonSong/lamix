@@ -24,8 +24,10 @@ struct Event: Codable { let ts: String; let kind: String; let text: String }
 struct Turn: Codable { let ts: String; let channel: String?; let duration: Int?; let tools: Int?; let preview: String }
 struct Activity: Codable { let busy: Bool; let busySince: String?; let busyElapsed: Int?; let events: [Event]; let turns: [Turn]; let lastEventAge: Int?
     enum CodingKeys: String, CodingKey { case busy, busySince = "busy_since", busyElapsed = "busy_elapsed", events, turns, lastEventAge = "last_event_age" } }
+struct BgTask: Codable { let taskId: String; let status: String; let prompt: String; let startedAt: String?; let age: Int?
+    enum CodingKeys: String, CodingKey { case taskId = "task_id", status, prompt, startedAt = "started_at", age } }
 struct Sched: Codable { let id: String; let desc: String?; let type: String?; let interval: Int?; let cron: String?; let next: String? }
-struct StateResp: Codable { let updated: String; let tasks: [TaskInfo]; let machine: Machine; let probes: [Probe]; let activity: Activity?; let scheduled: [Sched] }
+struct StateResp: Codable { let updated: String; let tasks: [TaskInfo]; let machine: Machine; let probes: [Probe]; let activity: Activity?; let scheduled: [Sched]; let background: [BgTask] }
 
 enum TaskStatus {
     static func color(_ s: String) -> Color {
@@ -104,13 +106,15 @@ final class Model: ObservableObject {
     var active: [TaskInfo] { (state?.tasks ?? []).filter { $0.status == "running" || $0.status == "failed" } }
     var planned: [TaskInfo] { (state?.tasks ?? []).filter { $0.status == "planned" } }
     var resident: [TaskInfo] { (state?.tasks ?? []).filter { $0.status == "resident" } }
+    var bgActive: [BgTask] { (state?.background ?? []).filter { $0.status == "running" } }
 
     /// 内容高度（按倍数）：头部 + 每个任务 + 小字行
     func contentHeight() -> CGFloat {
         let a = state?.activity
-        let idle = active.isEmpty && (a?.busy != true) && (a?.lastEventAge ?? 99999) > 600
+        let idle = active.isEmpty && bgActive.isEmpty && (a?.busy != true) && (a?.lastEventAge ?? 99999) > 600
         let rows = CGFloat(idle ? 1 : active.count)
         var h: CGFloat = 46 + 34 + 50 * rows + 12
+        h += 46 * CGFloat(bgActive.count)
         if !(state?.scheduled.isEmpty ?? true) { h += 15 }
         if !planned.isEmpty { h += 16 }
         if !resident.isEmpty { h += 15 }
@@ -148,12 +152,24 @@ struct WidgetView: View {
             ScrollView(.vertical) {   // 内容多了可以滚（伙伴 12-30：没有滚轮看不全）
                 VStack(alignment: .leading, spacing: S(8)) {
                 if let a = model.state?.activity { statusLine(a) }
-            if model.active.isEmpty && !isWorking {
+            if model.active.isEmpty && model.bgActive.isEmpty && !isWorking {
                 Text(model.error != nil ? "看板数据没取到" : "没有任务在跑")
                     .font(.system(size: S(15), weight: .medium)).foregroundColor(model.error != nil ? .orange : .secondary)
                     .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, S(10))
             } else {
                 ForEach(model.active) { t in TaskRow(t: t, S: S) }
+                ForEach(model.bgActive, id: \.taskId) { b in
+                    VStack(alignment: .leading, spacing: S(3)) {
+                        HStack(spacing: S(6)) {
+                            Circle().fill(Color.orange).frame(width: S(7), height: S(7))
+                            Text("后台任务：" + (b.prompt.isEmpty ? b.taskId : String(b.prompt.prefix(28)))).font(.system(size: S(12), weight: .semibold)).foregroundColor(.primary).lineLimit(1)
+                            Spacer(minLength: S(4))
+                            Text("运行中" + (b.age.map { " · 已 \(fmt($0))" } ?? "")).font(.system(size: S(10), weight: .medium)).foregroundColor(.orange)
+                        }
+                        Text(b.taskId + (b.startedAt.map { " · \($0) 起" } ?? "")).font(.system(size: S(10))).foregroundColor(.secondary).lineLimit(1)
+                    }
+                    .padding(.vertical, S(2))
+                }
                 if let sc = model.state?.scheduled, !sc.isEmpty {
                     Text("定时看护：" + sc.map { "\($0.id)" + ($0.interval.map { " 每 \($0 / 60) 分" } ?? "") }.joined(separator: " · ")).font(.system(size: S(10))).foregroundColor(.secondary).lineLimit(1)
                 }

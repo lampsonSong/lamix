@@ -160,6 +160,56 @@ def _activity() -> dict[str, Any]:
             "last_event_age": int(now - float(events[-1]["at"])) if events else 99999, "source": "daemon"}
 
 
+def _background_info() -> dict[str, Any]:
+    """daemon 提交后台任务时落的说明（~/.lamix/background_tasks.json）；旧任务没有就空。"""
+    try:
+        p = lamix_dir() / "background_tasks.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _background(max_rows: int = 20) -> list[dict[str, Any]]:
+    """Temporal 后台任务（/background、background_submit 提交的）：只读连接 Temporal 列 workflow，拿运行中的和 10 分钟内刚结束的。
+    连不上 / 没启用就返回 []（不能影响 /api/state）。"""
+    try:
+        import asyncio
+        from src.core.config import load_config
+        cfg = load_config() or {}
+        tcfg = cfg.get("temporal") or {}
+        if not tcfg.get("enabled", True):
+            return []
+        address = tcfg.get("address", "localhost:7233")
+        namespace = tcfg.get("namespace", "default")
+        queue = tcfg.get("task_queue", "lamix-background")
+
+        async def _run():
+            from temporalio.client import Client
+            client = await asyncio.wait_for(Client.connect(address, namespace=namespace), timeout=3)
+            rows = []
+            now = time.time()
+            info = _background_info()
+            async for item in client.list_workflows(f'TaskQueue = "{queue}" AND WorkflowType = "AgentTaskWorkflow"', page_size=50):
+                st = item.status.name.lower()
+                local_start = item.start_time.astimezone() if item.start_time else None
+                row = {"task_id": item.id, "status": st, "prompt": "", "started_at": local_start.strftime("%H:%M") if local_start else "",
+                       "age": int(now - item.start_time.timestamp()) if item.start_time else None}
+                meta = info.get(item.id) or {}
+                row["prompt"] = (meta.get("description") or meta.get("prompt") or "")[:90]
+                row["platform"] = meta.get("platform", "")
+                if st == "running":
+                    rows.append(row)
+                elif row["age"] is not None and row["age"] < 600 and item.close_time:
+                    row["age"] = int(now - item.close_time.timestamp())
+                    rows.append(row)
+                if len(rows) >= max_rows:
+                    break
+            return rows
+        return asyncio.run(_run())
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def collect_state() -> dict[str, Any]:
     cfg = load_config()
     procs = sh(["ps", "-eo", "pid,pcpu,rss,etime,command"]).splitlines()[1:]
@@ -182,5 +232,6 @@ def collect_state() -> dict[str, Any]:
         act = _activity()
     except Exception as exc:  # noqa: BLE001
         act = {"busy": False, "busy_since": None, "busy_elapsed": 0, "events": [], "turns": [], "last_event_age": 99999, "error": type(exc).__name__}
-    return {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "tasks": tasks, "processes": plist, "scheduled": _scheduled(), "machine": _machine(procs),
+    bg = _background()
+    return {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "tasks": tasks, "background": bg, "processes": plist, "scheduled": _scheduled(), "machine": _machine(procs),
             "ports": ports, "probes": _probes(cfg), "activity": act}

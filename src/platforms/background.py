@@ -8,10 +8,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 import logging
 logger = logging.getLogger(__name__)
@@ -30,6 +33,29 @@ class ContextSnapshot:
     channel: str  # 发起渠道
     chat_id: str  # 发起会话 ID
     project_context: str | None = None  # 当前项目上下文
+
+
+TASKS_FILE = Path.home() / ".lamix" / "background_tasks.json"
+
+
+def _persist_task_info(task_id: str, description: str, prompt: str, platform: str) -> None:
+    """task_id → 说明 / prompt 预览 落 ~/.lamix/background_tasks.json：Temporal 的 workflow 列表拿不到 prompt，
+    桌面小部件 / 看板（另一个进程）只能从这里读到任务名。失败不影响提交。"""
+    try:
+        TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if TASKS_FILE.exists():
+            try:
+                data = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                data = {}
+        data[task_id] = {"description": description or "", "prompt": prompt[:120], "platform": platform,
+                         "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        tmp = TASKS_FILE.with_name(TASKS_FILE.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, TASKS_FILE)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class BackgroundTaskManager:
@@ -70,6 +96,7 @@ class BackgroundTaskManager:
         if description:
             with self._lock:
                 self._descriptions[task_id] = description
+        _persist_task_info(task_id, description, prompt, platform)
         if self.temporal is not None:
             messages = [{"role": "system", "content": snapshot.system_prompt}]
             # Preserve background context as data, without orphaned tool calls.

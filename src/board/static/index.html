@@ -46,6 +46,7 @@
   <div class="strip" id="strip"></div>
   <h2>我起的后台任务</h2><div class="grid" id="tasks"></div>
   <h2>进程（只列和任务相关的）</h2><div class="card" id="procs"></div>
+  <h2>后台任务（Temporal）</h2><div class="card" id="bg"></div>
   <h2>lamix 定时任务</h2><div class="card" id="sched"></div>
 </main>
 <script>
@@ -73,6 +74,7 @@ async function tick(){
       </div>`).join('');
     document.getElementById('procs').innerHTML = s.processes.length ? `<table><tr><th>任务</th><th>PID</th><th>CPU%</th><th>内存 MB</th><th>已运行</th><th>命令</th></tr>${
       s.processes.map(p => `<tr><td>${esc(p.label)}</td><td class="mono">${p.pid}</td><td>${p.cpu}</td><td>${p.mem_mb}</td><td class="mono">${p.elapsed}</td><td class="mono muted">${esc(p.cmd)}</td></tr>`).join('')}</table>` : '<span class="muted">没有在跑的相关进程</span>';
+    document.getElementById('bg').innerHTML = (s.background || []).length ? `<table><tr><th>状态</th><th>任务</th><th>ID</th><th>开始</th></tr>${s.background.map(b => `<tr><td><span class="pill ${b.status === 'running' ? 'running' : (b.status === 'failed' ? 'failed' : 'done')}">${esc(b.status)}</span></td><td>${esc(b.prompt || '')}</td><td class="mono">${esc(b.task_id)}</td><td>${esc(b.started_at || '')}</td></tr>`).join('')}</table>` : '<span class="muted">没有后台任务</span>';
     document.getElementById('sched').innerHTML = s.scheduled.length ? `<table><tr><th>ID</th><th>说明</th><th>类型</th><th>间隔</th><th>cron</th><th>下次</th></tr>${
       s.scheduled.map(x => `<tr><td class="mono">${esc(x.id)}</td><td>${esc(x.desc)}</td><td>${esc(x.type || '')}</td><td>${x.interval ? (x.interval/60)+' 分' : ''}</td><td class="mono">${esc(JSON.stringify(x.cron || ''))}</td><td>${esc(x.next || '')}</td></tr>`).join('')}</table>` : '<span class="muted">无</span>';
     document.getElementById('lan').textContent = location.hostname.indexOf('127.') === 0 || location.hostname === 'localhost' ? '（手机同 Wi-Fi 打开 http://192.168.0.185:' + location.port + '）' : '';
