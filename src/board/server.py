@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from src.board.state import collect_state
-from src.board.tasks import LOG_WHITELIST, tail
+from src.board.tasks import allowed_logs, load_config, tail
 
 _STATIC = Path(__file__).parent / "static"
 
@@ -40,12 +40,22 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         u = urlparse(self.path)
         if u.path == "/api/state":
-            return self._json(collect_state())
-        if u.path == "/api/log":
+            try:
+                return self._json(collect_state())
+            except Exception as exc:  # noqa: BLE001  坏配置 / 子进程异常不能把服务打死
+                return self._json({"error": f"collect_state failed: {type(exc).__name__}"}, 503)
+        if u.path == "/api/log":   # 只允许任务清单里声明过的日志（按 resolve 后的绝对路径比对）
             q = parse_qs(u.query)
             path = (q.get("path") or [""])[0]
-            n = min(int((q.get("n") or ["60"])[0]), 400)
-            if not path.startswith(LOG_WHITELIST) or ".." in path:
+            try:
+                n = max(1, min(int((q.get("n") or ["60"])[0]), 400))
+            except ValueError:
+                return self._json({"error": "bad n"}, 400)
+            try:
+                resolved = str(Path(path).resolve())
+            except Exception:  # noqa: BLE001
+                resolved = ""
+            if not path or resolved not in allowed_logs(load_config()):
                 return self._json({"error": "path not allowed"}, 403)
             return self._json({"path": path, "tail": tail(path, n, 400)})
         if u.path in ("/", "/index.html"):
@@ -53,8 +63,8 @@ class _Handler(BaseHTTPRequestHandler):
             if not f.exists():
                 return self._send("board static missing".encode(), "text/plain; charset=utf-8", 404)
             return self._send(f.read_bytes(), "text/html; charset=utf-8")
-        if u.path == "/health":
-            return self._json({"ok": True, "ts": time.time()})
+        if u.path == "/health":   # 身份：安装器靠 app 字段确认是我们自己的服务，不是别的进程占了端口
+            return self._json({"ok": True, "app": "lamix-board", "ts": time.time()})
         self._json({"error": "not found"}, 404)
 
 

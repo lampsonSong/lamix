@@ -28,7 +28,7 @@ from typing import Any
 
 from src.board.activity import lamix_dir
 
-LOG_WHITELIST = ("/tmp/",)   # /api/log 只允许这些前缀（日志里可能有敏感内容，只给本机看板）
+LOG_WHITELIST: tuple[str, ...] = ()   # /api/log 只允许任务清单里声明过的日志（allowed_logs()；日志里可能有敏感内容）
 
 
 def config_path() -> Path:
@@ -60,7 +60,7 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
-def sh(cmd: list[str], timeout: float = 20) -> str:
+def sh(cmd: list[str], timeout: float = 5) -> str:
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
     except Exception:  # noqa: BLE001
@@ -137,19 +137,64 @@ def counter(path: str, kind: str, rx: str | None) -> str:
     return ""
 
 
+def _last_pos(path: str | None, pattern: str | None) -> int:
+    """日志里最后一个命中行的行号（-1 = 没有）。同一文件里 done / fail 谁后出现谁算，不信时间戳（同秒 / 无时间戳时会偏）。"""
+    if not path or not pattern or not Path(path).is_file():
+        return -1
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        return -1
+    pos, i = -1, 0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for l in f:
+                if rx.search(l):
+                    pos = i
+                i += 1
+    except Exception:  # noqa: BLE001
+        pass
+    return pos
+
+
+def valid_task(t: Any) -> bool:
+    """配置条目校验：必须是 dict、有 id、正则都能编译；坏条目跳过而不是把整个看板打挂。"""
+    if not isinstance(t, dict) or not t.get("id"):
+        return False
+    try:
+        for k in ("running", "done", "fail", "active"):
+            if t.get(k):
+                re.compile(t[k])
+        for c in t.get("counters", []):
+            if len(c) > 3 and c[3]:
+                re.compile(c[3])
+        for item in t.get("phase", []):
+            rx = item[1] if len(item) == 3 else item[0]
+            re.compile(rx)
+    except re.error:
+        return False
+    return True
+
+
 def task_state(t: dict[str, Any], procs: list[str]) -> tuple[str, str]:
-    st = "planned" if t.get("planned") else "waiting"
+    """状态优先级：进程活着 → running（常驻 → resident）；否则按日志终态（后出现的算）；常驻服务掉线 → failed；planned 只在还没开始时算。"""
     alive = [p for p in procs if t.get("running") and re.search(t["running"], p)]
-    fail = latest_markers(t.get("progress_log"), t.get("fail") or "$^", 1)
-    done = latest_markers(t.get("progress_log"), t.get("done") or "$^", 1)
-    if done:
-        st = "failed" if (fail and _ts(fail[0]) > _ts(done[0])) else "done"
-    if fail and not done:
-        st = "failed"
-    if alive and st != "failed":
-        st = "resident" if t.get("resident") else "running"
-    elif t.get("resident") and not alive:
-        st = "failed" if (t.get("port") and not _port_up(t["port"])) else ("waiting" if not t.get("port") else "failed")
+    if alive:
+        return ("resident" if t.get("resident") else "running"), _phase(t)
+    if t.get("resident"):
+        if t.get("port"):
+            return ("resident" if _port_up(int(t["port"])) else "failed"), ""
+        return "waiting", ""
+    log = t.get("progress_log")
+    p_done, p_fail = _last_pos(log, t.get("done")), _last_pos(log, t.get("fail"))
+    if p_done >= 0 or p_fail >= 0:
+        st = "failed" if p_fail > p_done else "done"
+    else:
+        st = "planned" if t.get("planned") else "waiting"
+    return st, _phase(t)
+
+
+def _phase(t: dict[str, Any]) -> str:
     phase, phase_ts = "", ""
     for item in t.get("phase", []):
         logp, rx, label = (item if len(item) == 3 else (t.get("progress_log"), item[0], item[1]))
@@ -157,7 +202,7 @@ def task_state(t: dict[str, Any], procs: list[str]) -> tuple[str, str]:
         if ms:
             m = re.match(r"\[(\d{4}-\d{2}-\d{2} (\d{2}:\d{2}))", ms[0])
             phase, phase_ts = label, (m.group(2) if m else "")
-    return st, (f"{phase_ts} {phase}".strip() if phase else "")
+    return (f"{phase_ts} {phase}".strip() if phase else "")
 
 
 _PORTS_CACHE: tuple[float, str] = (0.0, "")
@@ -174,21 +219,47 @@ def _port_up(port: int) -> bool:
     return bool(re.search(rf":{port}\b", _listening()))
 
 
+def allowed_logs(cfg: dict[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for t in cfg.get("tasks", []):
+        if valid_task(t) and t.get("enabled", True):
+            for p in ([t.get("progress_log")] if t.get("progress_log") else []) + list(t.get("logs", [])):
+                try:
+                    out.add(str(Path(p).resolve()))
+                except Exception:  # noqa: BLE001
+                    pass
+    return out
+
+
 def collect_tasks(cfg: dict[str, Any], procs: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     tasks, ports = [], []
     for t in cfg.get("tasks", []):
-        if not t.get("enabled", True):
+        if not t.get("enabled", True) or not valid_task(t):
             continue
         st, phase = task_state(t, procs)
-        rows = [{"label": c[0], "value": counter(c[1], c[2], c[3] if len(c) > 3 else None)} for c in t.get("counters", []) if len(c) >= 3]
+        rows = []
+        for c in t.get("counters", []):
+            if len(c) >= 3:
+                try:
+                    rows.append({"label": c[0], "value": counter(c[1], c[2], c[3] if len(c) > 3 else None)})
+                except Exception:  # noqa: BLE001
+                    rows.append({"label": c[0], "value": ""})
         logs = []
         for lp in t.get("logs", []):
-            tl = tail(lp, 6)
+            try:
+                tl = tail(lp, 6)
+            except Exception:  # noqa: BLE001
+                tl = []
             if tl:
                 logs.append({"path": lp, "tail": tl})
+        running_rx = t.get("running") or "$^"
         tasks.append({"id": t["id"], "group": t.get("group", ""), "title": t.get("title", t["id"]), "desc": t.get("desc", ""), "status": st, "phase": phase,
                       "markers": latest_markers(t.get("progress_log"), t.get("active") or "$^", 5), "counters": rows, "logs": logs,
-                      "procs": [p[:140] for p in procs if t.get("running") and re.search(t["running"], p)][:6]})
+                      "procs": [p[:140] for p in procs if re.search(running_rx, p)][:6]})
         if t.get("port"):
-            ports.append({"port": t["port"], "title": t.get("title", ""), "up": _port_up(t["port"])})
+            try:
+                up = _port_up(int(t["port"]))
+            except Exception:  # noqa: BLE001
+                up = False
+            ports.append({"port": t["port"], "title": t.get("title", ""), "up": up})
     return tasks, ports

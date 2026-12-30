@@ -57,15 +57,20 @@ final class Model: ObservableObject {
         onLayout?()
     }
 
+    private var seq = 0
+
     func refresh() {
-        lamixAlive = Self.lamixAlive()
+        let alive = Self.lamixAlive()
+        if alive != lamixAlive { lamixAlive = alive; onLayout?() }   // 显隐变化立刻生效，不等网络
+        seq += 1
+        let mySeq = seq
         guard let url = URL(string: "http://127.0.0.1:8795/api/state") else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 25
         req.cachePolicy = .reloadIgnoringLocalCacheData
         URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, mySeq == self.seq else { return }   // 旧请求的回调丢掉，不覆盖更新的状态
                 if let data, let s = try? JSONDecoder().decode(StateResp.self, from: data) {
                     self.state = s
                     self.error = nil
@@ -77,15 +82,21 @@ final class Model: ObservableObject {
         }.resume()
     }
 
-    /// lamix daemon 活着吗：~/.lamix/heartbeat/*.json 有 3 分钟内更新过的
+    /// lamix daemon 活着吗：~/.lamix/heartbeat/<pid>.json 里 task_id=daemon、没被用户主动停掉、pid 还在、90 秒内更新过（和 daemon 核心口径一致）
     nonisolated static func lamixAlive() -> Bool {
         let fm = FileManager.default
         let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".lamix/heartbeat")
-        guard let files = try? fm.contentsOfDirectory(atPath: dir.path) else { return false }
+        guard let files = try? fm.contentsOfDirectory(atPath: dir.path), files.first != nil else { return false }
         let now = Date()
-        for f in files {
+        for f in files where f.hasSuffix(".json") {
             let p = dir.appendingPathComponent(f)
-            if let attrs = try? fm.attributesOfItem(atPath: p.path), let m = attrs[.modificationDate] as? Date, now.timeIntervalSince(m) < 180 { return true }
+            guard let attrs = try? fm.attributesOfItem(atPath: p.path), let m = attrs[.modificationDate] as? Date,
+                  now.timeIntervalSince(m) >= -60, now.timeIntervalSince(m) < 90,
+                  let data = fm.contents(atPath: p.path),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["task_id"] as? String) == "daemon", (obj["user_stopped"] as? Bool) != true,
+                  let pid = (obj["pid"] as? NSNumber)?.int32Value, kill(pid, 0) == 0 else { continue }
+            return true
         }
         return false
     }

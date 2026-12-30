@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -63,20 +64,21 @@ def _machine(procs: list[str]) -> dict[str, Any]:
 
 def _probes(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     out = []
-    for pr in cfg.get("probes", []):
+    for pr in cfg.get("probes", []):   # 探针命令来自本机 board_tasks.json（0600，用户自己的）：缓存键含命令摘要，改了命令不会吃旧值
         label, cmd, cache = pr.get("label", "probe"), pr.get("cmd", ""), int(pr.get("cache_sec", 300))
-        if not cmd:
+        if not cmd or not isinstance(cmd, str):
             continue
+        key = f"{label}|{hashlib.sha1(cmd.encode()).hexdigest()[:12]}"
         with _PROBES_LOCK:
-            hit = _PROBES.get(label)
-            if hit and time.time() - hit[0] < cache:
-                out.append({"label": label, "value": hit[1], "checked_at": hit[2]})
-                continue
-        val = sh(["bash", "-c", cmd], timeout=40).strip().splitlines()
+            hit = _PROBES.get(key)
+        if hit and time.time() - hit[0] < max(10, cache):
+            out.append({"label": label, "value": hit[1], "checked_at": hit[2]})
+            continue
+        val = sh(["bash", "-c", cmd], timeout=20).strip().splitlines()
         v = (val[-1] if val else "unknown")[:40]
         checked = time.strftime("%H:%M")
         with _PROBES_LOCK:
-            _PROBES[label] = (time.time(), v, checked)
+            _PROBES[key] = (time.time(), v, checked)
         out.append({"label": label, "value": v, "checked_at": checked})
     return out
 

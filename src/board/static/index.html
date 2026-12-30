@@ -67,9 +67,9 @@ async function tick(){
         <span class="pill ${t.status}">${STATUS[t.status] || t.status}</span></div>
         <div class="desc">${esc(t.desc)}</div>
         ${t.phase ? `<div class="phase">${esc(t.phase)}</div>` : ''}
-        ${t.counters.length ? `<div class="chips">${t.counters.map(c => `<span class="chip">${esc(c.label)}<b>${c.value}</b></span>`).join('')}</div>` : ''}
+        ${t.counters.length ? `<div class="chips">${t.counters.map(c => `<span class="chip">${esc(c.label)}<b>${esc(c.value)}</b></span>`).join('')}</div>` : ''}
         ${t.procs.length ? `<details><summary>${t.procs.length} 个相关进程</summary><pre>${esc(t.procs.join('\n'))}</pre></details>` : ''}
-        ${t.logs.filter(l => l.tail.length).map(l => `<details><summary>${esc(l.path.split('/').pop())}</summary><pre>${esc(l.tail.join('\n'))}… <a href="#" onclick="return full('${esc(l.path)}')">整段看</a></pre></details>`).join('')}
+        ${t.logs.filter(l => l.tail.length).map(l => `<details><summary>${esc(l.path.split('/').pop())}</summary><pre>${esc(l.tail.join('\n'))}… <a href="#" class="full" data-path="${esc(l.path)}">整段看</a></pre></details>`).join('')}
       </div>`).join('');
     document.getElementById('procs').innerHTML = s.processes.length ? `<table><tr><th>任务</th><th>PID</th><th>CPU%</th><th>内存 MB</th><th>已运行</th><th>命令</th></tr>${
       s.processes.map(p => `<tr><td>${esc(p.label)}</td><td class="mono">${p.pid}</td><td>${p.cpu}</td><td>${p.mem_mb}</td><td class="mono">${p.elapsed}</td><td class="mono muted">${esc(p.cmd)}</td></tr>`).join('')}</table>` : '<span class="muted">没有在跑的相关进程</span>';
@@ -79,7 +79,7 @@ async function tick(){
   }catch(e){ document.getElementById('upd').textContent = '刷新失败：' + e; }
 }
 function k(l, v){ return `<div class="k"><div class="l">${esc(l)}</div><div class="v">${esc(v)}</div></div>`; }
-function full(path){ window.open('/api/log?path=' + encodeURIComponent(path) + '&n=300'); return false; }
+document.addEventListener('click', e => { const a = e.target.closest('a.full'); if (!a) return false; window.open('/api/log?path=' + encodeURIComponent(a.dataset.path) + '&n=300'); e.preventDefault(); return false; });
 tick(); setInterval(tick, 10000);
 </script>
 </body>

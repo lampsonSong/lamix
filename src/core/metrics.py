@@ -99,9 +99,10 @@ class TaskCollector:
             input_preview=input_preview[:100],
         )
         self._timer.start()
-        try:  # 桌面小部件 / 看板：登记「开始一轮」
+        self._turn_id = None
+        try:  # 桌面小部件 / 看板：登记「开始一轮」（带 turn_id，结束时按 id 归属）
             from src.board import activity
-            activity.turn_start(channel, input_preview, session_id)
+            self._turn_id = activity.turn_start(channel, input_preview, session_id)
         except Exception:  # noqa: BLE001
             pass
 
@@ -135,7 +136,7 @@ class TaskCollector:
 
         try:  # 桌面小部件 / 看板：登记「这一轮结束」
             from src.board import activity
-            activity.turn_finish(self._metrics.duration, self._metrics.tool_call_count, bool(success))
+            activity.turn_finish(self._metrics.duration, self._metrics.tool_call_count, bool(success), getattr(self, "_turn_id", None))
         except Exception:  # noqa: BLE001
             pass
         _write_metrics(self._metrics)

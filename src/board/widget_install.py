@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -89,27 +90,19 @@ def _running(pattern: str) -> bool:
     return bool(subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.strip())
 
 
-def _plist(label: str, argv: list[str], log: str, cwd: str = "") -> str:
-    args = "\n".join(f"    <string>{a}</string>" for a in argv)
-    workdir = f"  <key>WorkingDirectory</key><string>{cwd}</string>\n" if cwd else ""
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{label}</string>
-  <key>ProgramArguments</key><array>
-{args}
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ProcessType</key><string>Interactive</string>
-{workdir}  <key>StandardOutPath</key><string>{log}</string>
-  <key>StandardErrorPath</key><string>{log}</string>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string></dict>
-</dict>
-</plist>
-</plist>
-"""
+def _plist_dict(label: str, argv: list[str], log: str, cwd: str = "") -> dict:
+    d = {"Label": label, "ProgramArguments": argv, "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Interactive",
+         "StandardOutPath": log, "StandardErrorPath": log, "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"}}
+    if cwd:
+        d["WorkingDirectory"] = cwd
+    return d
+
+
+def _write_plist(path: Path, d: dict) -> None:
+    """用 plistlib 生成（合法 XML、自动转义）；回读校验一次。"""
+    data = plistlib.dumps(d)
+    plistlib.loads(data)
+    path.write_bytes(data)
 
 
 def build_app(dry_run: bool = False) -> Path:
@@ -119,49 +112,91 @@ def build_app(dry_run: bool = False) -> Path:
     swiftc = shutil.which("swiftc")
     if not swiftc:
         raise SystemExit("没找到 swiftc：请先装 Xcode 命令行工具（xcode-select --install），再执行 lamix widget install")
-    exe = app / "Contents" / "MacOS" / "LamixTasks"
-    if app.exists():
-        shutil.rmtree(app)
-    (app / "Contents" / "MacOS").mkdir(parents=True)
+    app.parent.mkdir(parents=True, exist_ok=True)
+    tmp_app = app.with_name(app.name + ".build")
+    if tmp_app.exists():
+        shutil.rmtree(tmp_app)
+    (tmp_app / "Contents" / "MacOS").mkdir(parents=True)
+    exe = tmp_app / "Contents" / "MacOS" / "LamixTasks"
     cmd = [swiftc, "-O", "-swift-version", "5", "-parse-as-library", "-framework", "SwiftUI", "-framework", "AppKit",
            str(_SRC / "LamixTasksWidget.swift"), "-o", str(exe)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
+        shutil.rmtree(tmp_app, ignore_errors=True)
         raise SystemExit(f"编译失败：\n{r.stderr[-2000:]}")
-    shutil.copy2(_SRC / "Info.plist", app / "Contents" / "Info.plist")
-    subprocess.run(["codesign", "--force", "--sign", "-", str(app)], capture_output=True)
+    shutil.copy2(_SRC / "Info.plist", tmp_app / "Contents" / "Info.plist")
+    subprocess.run(["codesign", "--force", "--sign", "-", str(tmp_app)], capture_output=True)
+    old = app.with_name(app.name + ".old")
+    if old.exists():
+        shutil.rmtree(old)
+    if app.exists():   # 先挪开旧版本，装失败可以恢复
+        app.rename(old)
+    tmp_app.rename(app)
+    shutil.rmtree(old, ignore_errors=True)
     return app
 
 
-def install(dry_run: bool = False, open_window: bool = False) -> str:
+def _health_ok(port: int) -> bool:
+    try:
+        import urllib.request
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+            return json.loads(r.read().decode()).get("app") == "lamix-board"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def install(dry_run: bool = False, host: str = "127.0.0.1") -> str:
+    """编译 → 装两个 launchd agent。默认只绑 127.0.0.1（状态里有对话预览 / 命令行 / 日志，不该默认暴露到局域网）；
+    任一步失败：撤销本次加载、恢复旧 plist，非零退出。"""
     lines: list[str] = []
     app = build_app(dry_run)
     agents = _agents_dir()
     agents.mkdir(parents=True, exist_ok=True)
     board_plist = agents / f"{LABEL_BOARD}.plist"
     widget_plist = agents / f"{LABEL_WIDGET}.plist"
-    board_argv = [_python(), "-m", "src.board.server", "serve", "--port", str(PORT), "--host", "0.0.0.0"]
+    board_argv = [_python(), "-m", "src.board.server", "serve", "--port", str(PORT), "--host", host]
     widget_argv = [str(app / "Contents" / "MacOS" / "LamixTasks")]
     if dry_run:
         lines.append(f"[dry-run] 编译 {_SRC / 'LamixTasksWidget.swift'} → {app}")
         lines.append(f"[dry-run] launchd {LABEL_BOARD}: {' '.join(board_argv)}")
         lines.append(f"[dry-run] launchd {LABEL_WIDGET}: {' '.join(widget_argv)}")
         return "\n".join(lines)
-    _bootout(LABEL_BOARD)
-    _bootout(LABEL_WIDGET)
-    ok_board = _install_agent(board_plist, LABEL_BOARD, board_argv, "/tmp/lamix_board.log", cwd=str(_REPO))
-    ok_widget = _install_agent(widget_plist, LABEL_WIDGET, widget_argv, "/tmp/lamix_widget.log")
-    for _ in range(30):
-        try:
-            import urllib.request
-            if urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2).status == 200:
+    # 备份旧 plist（有的话），失败时恢复
+    backup = {}
+    for pl in (board_plist, widget_plist):
+        backup[pl] = pl.read_bytes() if pl.exists() else None
+        _bootout(pl.stem)
+    stage = "write-plist"
+    try:
+        _write_plist(board_plist, _plist_dict(LABEL_BOARD, board_argv, "/tmp/lamix_board.log", cwd=str(_REPO)))
+        _write_plist(widget_plist, _plist_dict(LABEL_WIDGET, widget_argv, "/tmp/lamix_widget.log"))
+        stage = f"bootstrap {LABEL_BOARD}"
+        if not _bootstrap(board_plist):
+            raise RuntimeError(f"launchd bootstrap {LABEL_BOARD} 失败（看 log show --predicate 'process == \"launchd\"'）")
+        stage = "health"
+        for _ in range(30):
+            if _health_ok(PORT):
                 break
-        except Exception:  # noqa: BLE001
             time.sleep(1)
-    if not (ok_board and ok_widget):
-        lines.append(f"launchd 加载结果：状态服务 {'ok' if ok_board else '失败'}，小部件 {'ok' if ok_widget else '失败'}（看 log show --predicate 'process == \"launchd\"'）")
+        else:
+            raise RuntimeError(f"状态服务 30 秒内没就绪（端口 {PORT} 上不是 lamix-board？）")
+        stage = f"bootstrap {LABEL_WIDGET}"
+        if not _bootstrap(widget_plist):
+            raise RuntimeError(f"launchd bootstrap {LABEL_WIDGET} 失败")
+    except (RuntimeError, SystemExit) as exc:
+        _bootout(LABEL_BOARD)
+        _bootout(LABEL_WIDGET)
+        for pl, data in backup.items():
+            if data is not None:
+                pl.write_bytes(data)
+                _bootstrap(pl)
+            elif pl.exists():
+                pl.unlink()
+        raise SystemExit(f"安装失败于「{stage}」：{exc}\n已回滚到安装前的状态。")
     lines.append("已安装：")
-    lines.append(f"  状态服务  launchd {LABEL_BOARD} → http://127.0.0.1:{PORT}/（手机同 Wi-Fi：http://<本机IP>:{PORT}/）")
+    lines.append(f"  状态服务  launchd {LABEL_BOARD} → http://127.0.0.1:{PORT}/" + ("" if host == "127.0.0.1" else f"（已对局域网开放 {host}）"))
+    if host == "127.0.0.1":
+        lines.append("  只绑本机；要在手机上看：lamix widget install --lan（状态里有对话预览，别在不可信网络开）")
     lines.append(f"  桌面小部件 launchd {LABEL_WIDGET} → {app}")
     lines.append("  小部件只在 lamix daemon 在跑时显示；任务清单：lamix board edit")
     return "\n".join(lines)
@@ -175,12 +210,11 @@ def uninstall(dry_run: bool = False) -> str:
     for p in (_agents_dir() / f"{LABEL_BOARD}.plist", _agents_dir() / f"{LABEL_WIDGET}.plist"):
         if p.exists():
             p.unlink()
-    subprocess.run(["pkill", "-f", "LamixTasks.app/Contents/MacOS/LamixTasks"], capture_output=True)
-    subprocess.run(["pkill", "-f", "src.board.server serve"], capture_output=True)
+    subprocess.run(["pkill", "-f", str(lamix_dir() / "widget" / "LamixTasks.app" / "Contents" / "MacOS" / "LamixTasks")], capture_output=True)   # 只杀自己的 app
     app = lamix_dir() / "widget"
     if app.exists():
         shutil.rmtree(app)
-    return "已卸载（任务清单 board_tasks.json 保留）"
+    return "已卸载（launchd 已卸、小部件进程已结束、app 已删；任务清单 board_tasks.json 保留）"
 
 
 def status() -> str:
@@ -204,12 +238,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="widget_action")
     p = sub.add_parser("install", help="编译并安装桌面小部件 + 状态服务（可选装）")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--lan", action="store_true", help="状态服务对局域网开放（默认只绑 127.0.0.1）")
     sub.add_parser("uninstall", help="卸载")
     sub.add_parser("status", help="看装没装")
     sub.add_parser("open", help="打开网页版")
     a = ap.parse_args(argv)
     if a.widget_action == "install":
-        print(install(dry_run=a.dry_run))
+        print(install(dry_run=a.dry_run, host="0.0.0.0" if getattr(a, "lan", False) else "127.0.0.1"))
     elif a.widget_action == "uninstall":
         print(uninstall())
     elif a.widget_action == "status":

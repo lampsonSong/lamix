@@ -1097,6 +1097,7 @@ def _build_parser() -> argparse.ArgumentParser:
     widget_sub = widget_parser.add_subparsers(dest="widget_action")
     widget_install_p = widget_sub.add_parser("install", help="编译并安装桌面小部件 + 状态服务")
     widget_install_p.add_argument("--dry-run", action="store_true", help="只打印将要做的事")
+    widget_install_p.add_argument("--lan", action="store_true", help="状态服务对局域网开放（默认只绑 127.0.0.1）")
     widget_sub.add_parser("uninstall", help="卸载")
     widget_sub.add_parser("status", help="看装没装")
     widget_sub.add_parser("open", help="打开网页版看板")
@@ -1200,10 +1201,15 @@ def main() -> None:
         _argv = [getattr(args, "widget_action", "") or "status"]
         if getattr(args, "dry_run", False):
             _argv.append("--dry-run")
+        if getattr(args, "lan", False):
+            _argv.append("--lan")
         _widget_main(_argv)
     elif args.command == "board":
         from src.board.server import main as _board_main
-        _board_main([getattr(args, "board_action", "") or "status"])
+        _argv = [getattr(args, "board_action", "") or "status"]
+        if _argv[0] == "serve":
+            _argv += ["--port", str(a_port) if (a_port := getattr(args, "port", None)) else "8795", "--host", getattr(args, "host", None) or "127.0.0.1"]
+        _board_main(_argv)
     elif args.command == "vault":
         run_vault(args)
 
