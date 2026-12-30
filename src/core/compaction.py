@@ -54,6 +54,7 @@ MODEL_CONTEXT_PREFIXES: list[tuple[str, int]] = [
     ("glm-4.5",       128_000),
     ("glm-4",         128_000),   # GLM-4 / 4-Plus / 4-Air 等
     # MiniMax series
+    ("minimax-m4",    1_000_000),  # MiniMax-M4 / M4-highspeed: 1M context（漏登记会掉到默认 131k，误触发压缩）
     ("MiniMax-M3",    204_800),
     ("MiniMax-M2",    204_800),   # M2 / M2.1 / M2.5 / M2.7 及 highspeed 变体
     # DeepSeek series

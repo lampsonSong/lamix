@@ -323,3 +323,14 @@ class TestApplyCompaction:
         assert result is not None
         assert mock_llm.messages[0]["role"] == "system"
         assert mock_llm.messages[0]["content"] == "system prompt"
+
+
+def test_minimax_m4_context_window_registered():
+    """MiniMax-M4 是 1M context；漏登记会掉到默认 131k，45 万 token 的会话被误判 341% 并触发压缩。"""
+    from src.core.compaction import resolve_context_window
+
+    assert resolve_context_window("MiniMax-M4") == 1_000_000
+    assert resolve_context_window("MiniMax-M4-highspeed") == 1_000_000
+    # 不误伤 M2 / M3，explicit 仍然优先
+    assert resolve_context_window("MiniMax-M3") == 204_800
+    assert resolve_context_window("MiniMax-M4", 500_000) == 500_000
