@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lamix 后台任务看板</title>
+<style>
+  :root{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e6e8ee;--muted:#8b93a7;--run:#3b82f6;--ok:#22c55e;--bad:#ef4444;--wait:#64748b;--plan:#a78bfa;--warn:#f59e0b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif}
+  header{display:flex;align-items:center;gap:14px;padding:12px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:2}
+  h1{font-size:16px;margin:0;font-weight:600}
+  .sub{color:var(--muted);font-size:12px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block;margin-right:6px}
+  main{padding:14px 18px 40px;max-width:1500px}
+  .strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
+  .k{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .k .v{font-size:20px;font-weight:600;margin-top:2px}
+  .k .l{color:var(--muted);font-size:12px}
+  h2{font-size:13px;color:var(--muted);margin:18px 0 8px;font-weight:600;letter-spacing:.02em}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+  .card .top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+  .card .t{font-weight:600}
+  .card .g{color:var(--muted);font-size:11px;margin-top:2px}
+  .pill{font-size:11px;padding:3px 8px;border-radius:999px;white-space:nowrap;color:#fff;background:var(--wait)}
+  .pill.resident{background:#0ea5e9}.pill.running{background:var(--run)} .pill.done{background:var(--ok)} .pill.failed{background:var(--bad)} .pill.planned{background:var(--plan)}
+  .desc{color:var(--muted);font-size:12px;margin:6px 0 8px}
+  .phase{font-size:12px;color:#cbd5e1;background:#0f1115;border:1px solid var(--line);border-radius:8px;padding:6px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .chip{background:#0f1115;border:1px solid var(--line);border-radius:8px;padding:4px 8px;font-size:12px}
+  .chip b{font-size:14px;margin-left:4px}
+  details{margin-top:8px} summary{cursor:pointer;color:var(--muted);font-size:12px}
+  pre{background:#0b0d11;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:11px;line-height:1.4;overflow:auto;max-height:220px;margin:6px 0 0;white-space:pre-wrap;word-break:break-all;color:#c9d1e0}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:500}
+  .mono{font-family:ui-monospace,Menlo,monospace}
+  .muted{color:var(--muted)}
+  a{color:#7dd3fc}
+</style>
+</head>
+<body>
+<header><h1>Lamix 后台任务看板</h1><span class="sub" id="upd"></span><span class="sub" id="lan"></span></header>
+<main>
+  <div class="strip" id="strip"></div>
+  <h2>我起的后台任务</h2><div class="grid" id="tasks"></div>
+  <h2>进程（只列和任务相关的）</h2><div class="card" id="procs"></div>
+  <h2>lamix 定时任务</h2><div class="card" id="sched"></div>
+</main>
+<script>
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const STATUS = {running:'运行中', done:'已完成', failed:'失败', waiting:'等待/空闲', planned:'已排期', resident:'常驻'};
+async function tick(){
+  try{
+    const r = await fetch('/api/state', {cache:'no-store'}); const s = await r.json();
+    document.getElementById('upd').textContent = '更新于 ' + s.updated + ' · 每 10 秒自动刷新';
+    const m = s.machine;
+    document.getElementById('strip').innerHTML = [
+      k('空闲内存', (m.free_pct ?? '--') + '%'), k('交换区', (m.swap_used_gb ?? '--') + ' / ' + (m.swap_total_gb ?? '--') + ' GB'),
+      k('负载', m.load.join(' / ')), ...s.probes.map(p => k(p.label, (p.value || '--') + (p.checked_at ? '（' + p.checked_at + ' 查）' : ''))),
+      ...s.ports.map(p => k('端口 ' + p.port, p.up ? '在线' : '离线'))
+    ].join('');
+    document.getElementById('tasks').innerHTML = s.tasks.map(t => `
+      <div class="card">
+        <div class="top"><div><div class="t">${esc(t.title)}</div><div class="g">${esc(t.group)} · ${esc(t.id)}</div></div>
+        <span class="pill ${t.status}">${STATUS[t.status] || t.status}</span></div>
+        <div class="desc">${esc(t.desc)}</div>
+        ${t.phase ? `<div class="phase">${esc(t.phase)}</div>` : ''}
+        ${t.counters.length ? `<div class="chips">${t.counters.map(c => `<span class="chip">${esc(c.label)}<b>${c.value}</b></span>`).join('')}</div>` : ''}
+        ${t.procs.length ? `<details><summary>${t.procs.length} 个相关进程</summary><pre>${esc(t.procs.join('\n'))}</pre></details>` : ''}
+        ${t.logs.filter(l => l.tail.length).map(l => `<details><summary>${esc(l.path.split('/').pop())}</summary><pre>${esc(l.tail.join('\n'))}… <a href="#" onclick="return full('${esc(l.path)}')">整段看</a></pre></details>`).join('')}
+      </div>`).join('');
+    document.getElementById('procs').innerHTML = s.processes.length ? `<table><tr><th>任务</th><th>PID</th><th>CPU%</th><th>内存 MB</th><th>已运行</th><th>命令</th></tr>${
+      s.processes.map(p => `<tr><td>${esc(p.label)}</td><td class="mono">${p.pid}</td><td>${p.cpu}</td><td>${p.mem_mb}</td><td class="mono">${p.elapsed}</td><td class="mono muted">${esc(p.cmd)}</td></tr>`).join('')}</table>` : '<span class="muted">没有在跑的相关进程</span>';
+    document.getElementById('sched').innerHTML = s.scheduled.length ? `<table><tr><th>ID</th><th>说明</th><th>类型</th><th>间隔</th><th>cron</th><th>下次</th></tr>${
+      s.scheduled.map(x => `<tr><td class="mono">${esc(x.id)}</td><td>${esc(x.desc)}</td><td>${esc(x.type || '')}</td><td>${x.interval ? (x.interval/60)+' 分' : ''}</td><td class="mono">${esc(JSON.stringify(x.cron || ''))}</td><td>${esc(x.next || '')}</td></tr>`).join('')}</table>` : '<span class="muted">无</span>';
+    document.getElementById('lan').textContent = location.hostname.indexOf('127.') === 0 || location.hostname === 'localhost' ? '（手机同 Wi-Fi 打开 http://192.168.0.185:' + location.port + '）' : '';
+  }catch(e){ document.getElementById('upd').textContent = '刷新失败：' + e; }
+}
+function k(l, v){ return `<div class="k"><div class="l">${esc(l)}</div><div class="v">${esc(v)}</div></div>`; }
+function full(path){ window.open('/api/log?path=' + encodeURIComponent(path) + '&n=300'); return false; }
+tick(); setInterval(tick, 10000);
+</script>
+</body>
+</html>

@@ -99,6 +99,11 @@ class TaskCollector:
             input_preview=input_preview[:100],
         )
         self._timer.start()
+        try:  # 桌面小部件 / 看板：登记「开始一轮」
+            from src.board import activity
+            activity.turn_start(channel, input_preview, session_id)
+        except Exception:  # noqa: BLE001
+            pass
 
     def record_tool_call(self) -> None:
         self._metrics.tool_call_count += 1
@@ -128,6 +133,11 @@ class TaskCollector:
         if not self._metrics.success:
             self._metrics.llm_error = True
 
+        try:  # 桌面小部件 / 看板：登记「这一轮结束」
+            from src.board import activity
+            activity.turn_finish(self._metrics.duration, self._metrics.tool_call_count, bool(success))
+        except Exception:  # noqa: BLE001
+            pass
         _write_metrics(self._metrics)
         return self._metrics
 

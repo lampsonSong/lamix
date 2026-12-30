@@ -512,6 +512,11 @@ class FeishuAdapter(BasePlatformAdapter):
             msg_id = self._send_with_retry(_do_send)
             if msg_id:
                 logger.info(f"[feishu] 消息发送成功 to={chat_id}")
+                try:
+                    from src.board import activity
+                    activity.record("sent", "回复已发到飞书")
+                except Exception:  # noqa: BLE001
+                    pass
             return msg_id
         except Exception as e:
             logger.error(f"[feishu] 文本消息发送最终失败: {e}")
@@ -924,6 +929,11 @@ class FeishuAdapter(BasePlatformAdapter):
             ):
                 self._dedup.mark_processed(message_id)
                 logger.info(f"[feishu] 消息已入队，等待当前任务中断后处理")
+                try:
+                    from src.board import activity
+                    activity.record("recv", "收到新消息，排队处理")
+                except Exception:  # noqa: BLE001
+                    pass
                 return
 
             # /exit 命令

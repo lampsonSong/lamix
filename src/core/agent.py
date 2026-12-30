@@ -33,6 +33,15 @@ _DEFAULT_MAX_TOOL_ROUNDS = 30
 
 
 
+
+def _board_activity(fn) -> None:
+    """给桌面小部件 / 看板登记「此刻在干什么」；任何异常都不能影响主流程。"""
+    try:
+        from src.board import activity
+        fn(activity)
+    except Exception:  # noqa: BLE001
+        pass
+
 class Agent:
     # LLM 调用链重试参数（2026-12-01 定；类属性便于按实例/测试覆盖）
     # - PRIMARY_TIMEOUT：主模型单次请求超时，与 fallback 对齐（60s 会误杀大上下文的正常慢响应）
@@ -618,6 +627,7 @@ class Agent:
 
                 if not parsed.tool_calls:
                     logger.info(f"tool_loop round {round_num+1}: finish (no tool_calls), content_len={len(parsed.content or '')}")
+                    _board_activity(lambda a, n=len(parsed.content or ''): a.record("finish", f"回复生成完毕（{n} 字）"))
                     return parsed.content or ""
 
                 for tc in parsed.tool_calls:
@@ -628,6 +638,7 @@ class Agent:
                         f"tool_loop round {round_num+1}: dispatch "
                         f"{tc.name}({redact_text(tc.raw_arguments)[:200]})"
                     )
+                    _board_activity(lambda a, _n=tc.name, _args=tc.raw_arguments: a.tool(_n, _args))
 
                     # 写 tool_call trace
                     if self.session_id:
@@ -914,6 +925,7 @@ class Agent:
                 mark_reflection_done()
                 if hints:
                     logger.info(f"[后台反思] 沉淀完成: {'; '.join(hints)}")
+                    _board_activity(lambda a, _h='; '.join(hints): a.record("reflect", "记忆沉淀：" + _h[:70]))
                     if _notify:
                         _notify(f"📝 反思沉淀完成:\n" + "\n".join(f"  • {h}" for h in hints))
                     # 刷新 skill/index，确保本次 session 能加载新建的 skill

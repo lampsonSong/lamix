@@ -1093,6 +1093,21 @@ def _build_parser() -> argparse.ArgumentParser:
     vault_run.add_argument("cmd", nargs=argparse.REMAINDER, metavar="cmd",
                            help="命令（建议用 -- 分隔）")
 
+    widget_parser = subparsers.add_parser("widget", help="macOS 桌面小部件（看 lamix 在跑的任务；可选安装）")
+    widget_sub = widget_parser.add_subparsers(dest="widget_action")
+    widget_install_p = widget_sub.add_parser("install", help="编译并安装桌面小部件 + 状态服务")
+    widget_install_p.add_argument("--dry-run", action="store_true", help="只打印将要做的事")
+    widget_sub.add_parser("uninstall", help="卸载")
+    widget_sub.add_parser("status", help="看装没装")
+    widget_sub.add_parser("open", help="打开网页版看板")
+    board_parser = subparsers.add_parser("board", help="本机状态服务（lamix board serve / edit / status）")
+    board_sub = board_parser.add_subparsers(dest="board_action")
+    board_serve = board_sub.add_parser("serve", help="前台运行状态服务（launchd 用）")
+    board_serve.add_argument("--port", type=int, default=8795)
+    board_serve.add_argument("--host", default="127.0.0.1")
+    board_sub.add_parser("edit", help="打开任务清单 board_tasks.json")
+    board_sub.add_parser("status", help="看服务是否在跑")
+
     return parser
 
 
@@ -1177,6 +1192,18 @@ def main() -> None:
         run_update(args)
     elif args.command == "config":
         run_config(args)
+    elif args.command == "widget":
+        if sys.platform != "darwin":
+            print_error("桌面小部件只支持 macOS")
+            sys.exit(1)
+        from src.board.widget_install import main as _widget_main
+        _argv = [getattr(args, "widget_action", "") or "status"]
+        if getattr(args, "dry_run", False):
+            _argv.append("--dry-run")
+        _widget_main(_argv)
+    elif args.command == "board":
+        from src.board.server import main as _board_main
+        _board_main([getattr(args, "board_action", "") or "status"])
     elif args.command == "vault":
         run_vault(args)
 

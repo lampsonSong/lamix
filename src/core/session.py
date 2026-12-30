@@ -385,6 +385,11 @@ class Session(SessionCommandsMixin):
             self._input_queue.put(user_input)
             self.agent.request_interrupt()
             logger.info("[session] 消息已入队，已请求中断当前任务")
+            try:
+                from src.board import activity
+                activity.record("recv", "收到新消息，排队处理")
+            except Exception:  # noqa: BLE001
+                pass
             return HandleResult(reply="", compaction_msg="")
 
         # 没有在处理 → 获取锁，进入处理循环
