@@ -83,13 +83,17 @@ def _schemas(final: bool = False):
 @activity.defn(name='lamix_decide')
 def decide(data: dict) -> dict:
     from src.core.config import load_config
-    from src.core.session import _create_llm
+    from src.core.session import build_llm_clients
     from src.core.agent import Agent
     from dataclasses import asdict
     with _heartbeat_pulse(details={'stage': 'model'}):
-        llm, adapter = _create_llm(load_config(), channel=data['channel'])
-        llm.messages = data['messages']
-        agent = Agent(llm, adapter)
+        # 后台任务也要能 fallback：以前这里只建主模型（Agent(llm, adapter)），主模型限流 / 超时就整条链失败
+        # （12-30 GLM 周限额后 bg_182927_* 两条任务第一轮 decide 就死）。
+        config = load_config()
+        primary_llm, primary_adapter, primary_name, _cw, llm_clients = build_llm_clients(config, channel=data['channel'])
+        fallback_models = [(cw['llm'], cw['adapter']) for name, cw in llm_clients.items() if name != primary_name]
+        primary_llm.messages = data['messages']
+        agent = Agent(primary_llm, primary_adapter, fallback_models=fallback_models)
         response = agent._chat_with_fallback(tools=_schemas(bool(data.get('final'))))
     parsed = agent.adapter.parse_response(response)
     return {'messages': agent.llm.messages + [response.choices[0].message.model_dump(exclude_none=True)],
