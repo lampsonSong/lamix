@@ -126,12 +126,14 @@ def counter(path: str, kind: str, rx: str | None) -> str:
                     last = l
         if kind == "count":
             return str(n)
-        if kind == "progress":
+        if kind in ("progress", "last_group"):
+            # 只在日志还在写的时候显示（3 分钟内有更新）：阶段跑完后留下的最后一行不是「卡住」，别再当进度展示
+            if time.time() - p.stat().st_mtime > 180:
+                return ""
             m = re.search(rx, last) if r else None
-            return f"{m.group(1)}/{m.group(2)}" if m else ""
-        if kind == "last_group":
-            m = re.search(rx, last) if r else None
-            return m.group(1) if m else ""
+            if not m:
+                return ""
+            return f"{m.group(1)}/{m.group(2)}" if kind == "progress" else m.group(1)
     except Exception:  # noqa: BLE001
         return ""
     return ""

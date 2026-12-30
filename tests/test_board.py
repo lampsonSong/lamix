@@ -98,6 +98,10 @@ def test_task_state_markers_phase_counters(lamix_home):
     assert st == "done" and phase.endswith("提特征中")
     assert counter(str(pos), "progress", r"(\d+)/(\d+) clips") == "2500/14520"
     assert counter(str(pos), "last_group", r"train pos (\d+)") == "39703"
+    import os, time as _t
+    os.utime(pos, (_t.time() - 600, _t.time() - 600))   # 日志 10 分钟没更新 → 不再当进度显示（阶段已结束 / 停更）
+    assert counter(str(pos), "progress", r"(\d+)/(\d+) clips") == ""
+    assert counter(str(pos), "last_group", r"train pos (\d+)") == ""
     assert counter(str(lamix_home / "nope.json"), "lines", None) == ""
     # 失败标记后出现（同一秒）→ failed；进程活着 → running 压过历史失败
     log.write_text(log.read_text() + "[2026-12-30 13:21:02] XP_V3_FAILED: POS\n", encoding="utf-8")
