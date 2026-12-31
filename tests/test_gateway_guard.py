@@ -119,6 +119,7 @@ class TestGuard:
     def test_restart_without_tasks_proceeds(self):
         from src import cli
         with patch.object(cli, "_running_background_tasks", return_value=[]), \
+             patch.object(cli, "_guard_boot_tasks"), \
              patch.object(cli, "gateway_stop") as stop, patch.object(cli, "gateway_start"):
             cli.gateway_restart()
         stop.assert_called_once_with(guard=False)
@@ -149,3 +150,70 @@ class TestParser:
         assert args.gateway_action == "stop" and args.force is True
         args = _build_parser().parse_args(["gateway", "stop"])
         assert args.force is False
+
+
+# ── boot task 守卫（2026-12-31 新增）─────────────────────────────────────────
+
+class TestBootTaskGuard:
+    def test_missing_file_refuses(self, tmp_path):
+        from src import cli
+        with pytest.raises(SystemExit) as e:
+            cli._guard_boot_tasks(force=False, path=tmp_path / "boot_tasks.json")
+        assert e.value.code == 2
+
+    def test_empty_list_refuses(self, tmp_path):
+        from src import cli
+        p = tmp_path / "boot_tasks.json"
+        p.write_text("[]", encoding="utf-8")
+        with pytest.raises(SystemExit) as e:
+            cli._guard_boot_tasks(force=False, path=p)
+        assert e.value.code == 2
+
+    def test_invalid_json_refuses(self, tmp_path):
+        from src import cli
+        p = tmp_path / "boot_tasks.json"
+        p.write_text("{oops", encoding="utf-8")
+        with pytest.raises(SystemExit) as e:
+            cli._guard_boot_tasks(force=False, path=p)
+        assert e.value.code == 2
+
+    def test_blank_task_refuses(self, tmp_path):
+        from src import cli
+        p = tmp_path / "boot_tasks.json"
+        p.write_text('[{"task": "   "}]', encoding="utf-8")
+        with pytest.raises(SystemExit) as e:
+            cli._guard_boot_tasks(force=False, path=p)
+        assert e.value.code == 2
+
+    def test_valid_task_passes(self, tmp_path):
+        from src import cli
+        p = tmp_path / "boot_tasks.json"
+        p.write_text('[{"task": "验证改动"}]', encoding="utf-8")
+        assert cli._guard_boot_tasks(force=False, path=p) is None
+        assert len(cli._pending_boot_tasks(p)) == 1
+
+    def test_force_bypasses(self, tmp_path):
+        from src import cli
+        assert cli._guard_boot_tasks(force=True, path=tmp_path / "nope.json") is None
+
+    def test_restart_refuses_without_boot_task(self, tmp_path, monkeypatch):
+        from src import cli
+        monkeypatch.setattr(cli, "_BOOT_TASKS_PATH", tmp_path / "boot_tasks.json")
+        with patch.object(cli, "_running_background_tasks", return_value=[]), \
+             patch.object(cli, "gateway_stop") as stop, patch.object(cli, "gateway_start") as start, \
+             pytest.raises(SystemExit) as e:
+            cli.gateway_restart()
+        assert e.value.code == 2
+        stop.assert_not_called()
+        start.assert_not_called()
+
+    def test_restart_proceeds_with_boot_task(self, tmp_path, monkeypatch):
+        from src import cli
+        p = tmp_path / "boot_tasks.json"
+        p.write_text('[{"task": "验证改动"}]', encoding="utf-8")
+        monkeypatch.setattr(cli, "_BOOT_TASKS_PATH", p)
+        with patch.object(cli, "_running_background_tasks", return_value=[]), \
+             patch.object(cli, "gateway_stop") as stop, patch.object(cli, "gateway_start") as start:
+            cli.gateway_restart()
+        stop.assert_called_once_with(guard=False)
+        start.assert_called_once()

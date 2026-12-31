@@ -158,16 +158,31 @@ description: {description or name + ' 技能'}
 
 
 def install_default_skills(default_skills_dir: Path) -> None:
-    """将 config/default_skills/ 中的平铺 .md 技能文件复制到 SKILLS_DIR（如果不存在）。"""
+    """将 config/default_skills/ 中的技能复制到 SKILLS_DIR（如果不存在）。
+
+    支持两种布局：平铺 `<name>.md`，以及目录式 `<name>/SKILL.md`。
+    回归事故（2026-12-31）：旧实现只 glob("*.md")，而仓库里的内置技能全是目录式，
+    于是一个都没装进 SKILLS_DIR；prompt_builder 的技能清单只扫 SKILLS_DIR，
+    导致 restart-daemon 等内置技能从来不出现在 agent 的技能清单里。
+    """
     SKILLS_DIR.mkdir(parents=True, exist_ok=True)
     if not default_skills_dir.exists():
         return
-    for skill_file in default_skills_dir.glob("*.md"):
-        if not skill_file.is_file():
+
+    sources: list[tuple[Path, Path]] = []
+    for skill_file in sorted(default_skills_dir.glob("*.md")):
+        if skill_file.is_file():
+            sources.append((skill_file, SKILLS_DIR / skill_file.name))
+    for skill_dir in sorted(default_skills_dir.iterdir()):
+        if not skill_dir.is_dir() or skill_dir.name.startswith("."):
             continue
-        dest = SKILLS_DIR / skill_file.name
+        skill_md = skill_dir / "SKILL.md"
+        if skill_md.is_file():
+            sources.append((skill_md, SKILLS_DIR / f"{skill_dir.name}.md"))
+
+    for src, dest in sources:
         if not dest.exists():
-            shutil.copy2(str(skill_file), str(dest))
+            shutil.copy2(str(src), str(dest))
 
 
 # ── Consolidation ─────────────────────────────────────────────────────────────

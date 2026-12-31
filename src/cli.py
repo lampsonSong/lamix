@@ -652,6 +652,54 @@ def _guard_running_background_tasks(action: str, force: bool) -> None:
     sys.exit(2)
 
 
+_BOOT_TASKS_PATH = LAMIX_DIR / "boot_tasks.json"
+
+
+def _pending_boot_tasks(path: Path | None = None) -> list[dict]:
+    """返回 boot_tasks.json 里待执行的 boot task（读不到 / 无效 / 空都当没有）。"""
+    import json
+
+    p = path or _BOOT_TASKS_PATH
+    try:
+        raw = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    try:
+        tasks = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(tasks, list):
+        return []
+    out: list[dict] = []
+    for t in tasks:
+        if isinstance(t, dict) and str(t.get("task", "")).strip():
+            out.append(t)
+        elif isinstance(t, str) and t.strip():
+            out.append({"task": t})
+    return out
+
+
+def _guard_boot_tasks(force: bool, path: Path | None = None) -> None:
+    """重启前必须有待办 boot task（--force 豁免）。
+
+    历史事故（2026-12-31）：合入目标驱动机制后重启 daemon，只排了重启、没写 boot task，
+    「重启后验证四件事」没有任何承接者 → 承诺的验证全部丢失；同一次重启还丢掉了 delayed
+    定时任务、杀掉了未 detach 的下载进程。重启会杀掉当前回合，承接者只能靠 boot task。
+    """
+    if force:
+        return
+    tasks = _pending_boot_tasks(path)
+    if tasks:
+        return
+    p = path or _BOOT_TASKS_PATH
+    print_error(f"{p} 里没有待执行的 boot task，重启后没有任何承接者。")
+    print_error('先写 boot task：[{"task": "验证改动：1) … 2) … 3) 汇报结果"}]（必须是实际验证，不是发通知）；')
+    print_error("确认不需要承接（纯重启）就加 --force。")
+    sys.exit(2)
+
+
 def gateway_stop(force: bool = False, guard: bool = True) -> None:
     """lamix gateway stop: 停止 daemon + watchdog（有后台任务在跑时拒绝，除非 --force）。"""
     import subprocess, signal, time
@@ -725,10 +773,15 @@ def gateway_stop(force: bool = False, guard: bool = True) -> None:
 
 
 def gateway_restart(force: bool = False) -> None:
-    """lamix gateway restart: 停止后再启动 daemon + watchdog（有后台任务在跑时拒绝，除非 --force）。"""
+    """lamix gateway restart: 停止后再启动 daemon + watchdog。
+
+    两道守卫（都可用 --force 豁免）：有后台任务在跑时拒绝；boot_tasks.json 里没有待办时拒绝
+    （重启会杀掉当前回合，没有 boot task 就没有承接者）。
+    """
     import time
 
     _guard_running_background_tasks("restart", force)
+    _guard_boot_tasks(force)
 
     # 先停止（守卫已做过，不重复查）
     print_info("正在停止 Lamix...")
@@ -1105,9 +1158,10 @@ def _build_parser() -> argparse.ArgumentParser:
     stop_parser = gateway_sub.add_parser("stop", help="停止 daemon + watchdog")
     stop_parser.add_argument("--force", action="store_true",
                              help="有后台任务在跑也停止（会把它们打断）")
-    restart_parser = gateway_sub.add_parser("restart", help="重启 daemon + watchdog")
+    restart_parser = gateway_sub.add_parser(
+        "restart", help="重启 daemon + watchdog（需有 boot task 或 --force）")
     restart_parser.add_argument("--force", action="store_true",
-                                help="有后台任务在跑也重启（会把它们打断）")
+                                help="有后台任务在跑 / 没有 boot task 也重启")
     # 内部子命令：frozen 环境下 watchdog/self 拉起 daemon 时使用
     # （源码环境走 python -m src.daemon / src.watchdog，无需这里）
     daemon_run_parser = gateway_sub.add_parser(
