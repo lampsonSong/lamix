@@ -4,8 +4,8 @@
 1. 加载配置、初始化 SessionManager
 2. 启动多平台消息网关（PlatformManager）
 3. 启动心跳（HeartbeatManager）
-4. 启动任务调度器（TaskScheduler）：自我审计
-5. 启动后执行 boot_tasks（重启前指定的待办）
+4. 启动任务调度器（TaskScheduler）：自我审计 + 60s 目标对账循环（GoalReconciler）
+5. 启动后执行 boot_tasks（重启前指定的待办）与首次对账恢复
 6. 主线程阻塞（signal 驱动优雅退出）
 7. 退出时保存 session
 """
@@ -25,6 +25,7 @@ import setproctitle
 
 from src.core.config import LAMIX_DIR, is_config_complete, load_config
 from src.core.constants import DEFAULT_AUDIT_HOUR, DEFAULT_AUDIT_MINUTE, REPORT_MAX_LENGTH
+from src.core.goal_reconciler import run_reconcile_tick
 from src.core.heartbeat import HeartbeatManager
 from src.core.process_launch import (
     ROLE_DAEMON,
@@ -46,7 +47,9 @@ from src.core.task_scheduler import (
     TaskConfig,
     TaskScheduler,
     TaskType,
+    get_scheduler,
     schedule,
+    set_session,
     shutdown as scheduler_shutdown,
     start as scheduler_start,
 )
@@ -77,6 +80,10 @@ from src.daemon_reload import (
 from src.daemon_state import _shutdown
 
 logger = logging.getLogger(__name__)
+
+GOAL_RECONCILE_INTERVAL_SECONDS = 60
+
+
 def _harden_log_dir(log_dir: Path) -> None:
     """日志目录 0700；目录内日志文件 0600。
 
@@ -107,12 +114,7 @@ SAFE_MODE_SCRIPT = Path(__file__).resolve().parent / "safe_mode.py"
 
 
 def _check_restart_flag() -> tuple[int | None, bool]:
-    """检查是否被 watchdog 重启。
-
-    Returns:
-        (old_pid, was_restarted): old_pid 为发起重启的旧进程 PID（可能是 None），
-        was_restarted 表示是否检测到重启标志。
-    """
+    """检查是否被 watchdog 重启。"""
     if not _RESTART_FLAG_PATH.exists():
         return None, False
     try:
@@ -127,11 +129,7 @@ def _check_restart_flag() -> tuple[int | None, bool]:
 
 
 def _run_llm_repair(report) -> str:
-    """审计报告的 LLM 自动修复闭环：记忆类未修复发现注入 session 执行修复。
-
-    返回追加到审计通知末尾的文本；无可修复项返回空字符串。
-    任何失败都不阻断审计通知本身（fail-soft）。
-    """
+    """审计报告的 LLM 自动修复闭环：记忆类未修复发现注入 session 执行修复。"""
     from src.core.self_audit import build_repair_prompt
 
     prompt = build_repair_prompt(report.findings)
@@ -185,12 +183,19 @@ def _self_audit_callback() -> None:
     _audit_log("[self_audit] 审计任务已提交到后台执行")
 
 
+def _goal_reconcile_callback() -> None:
+    """进程内目标对账循环：扫描 ~/.lamix/goals.json ↔ 在跑任务 ↔ 产物，自动重提/交付/升级。"""
+    try:
+        run_reconcile_tick()
+    except Exception as e:
+        logger.error(f"[goal_reconciler] 对账周期执行异常: {e}")
+
+
 def _register_tasks(session=None) -> None:
-    """注册所有定时任务。"""
+    """注册所有内置定时任务（复用全局单例调度器 + 启动持久化恢复 + 60s 目标对账）。"""
     global _scheduler
-    _scheduler = TaskScheduler()
+    _scheduler = get_scheduler()
     if session is not None:
-        from src.core.task_scheduler import set_session
         set_session(session)
     scheduler_start()
 
@@ -203,7 +208,20 @@ def _register_tasks(session=None) -> None:
         description="每日审计（凌晨4点）",
     ))
 
-    logger.info("[daemon] 任务调度器已启动（审计检查）")
+    schedule(TaskConfig(
+        task_id="goal_reconciler_check",
+        task_type=TaskType.INTERVAL,
+        interval_seconds=GOAL_RECONCILE_INTERVAL_SECONDS,
+        func=_goal_reconcile_callback,
+        description="目标驱动对账循环（每60秒扫描目标↔任务↔产物）",
+    ))
+
+    # 启动后 5 秒立即跑一次对账，接管重启/停机期间中断的目标与任务
+    boot_timer = threading.Timer(5.0, _goal_reconcile_callback)
+    boot_timer.daemon = True
+    boot_timer.start()
+
+    logger.info("[daemon] 任务调度器已启动（每日审计 + 60s 目标对账循环）")
 
 
 # ── 信号与退出 ───────────────────────────────────────────────────────────────
@@ -218,14 +236,7 @@ def _signal_handler(signum: int, _frame: object | None) -> None:
 
 
 def _check_single_instance() -> None:
-    """检查是否已有 daemon 实例在运行，若有则退出。
-
-    两层检测：
-    1. PID 文件 → 快速路径，读取记录的 PID 并校验其身份确为 daemon
-       （防止 daemon.pid 里是 cli 或被复用的 PID 导致误判为“已在运行”）
-    2. 进程名扫描 → 扫描所有真正的 daemon 进程（comm=lamix 且命令行含 daemon 标识），
-       杀掉孤儿后继续。仅杀 daemon，不误伤 cli/watchdog。
-    """
+    """检查是否已有 daemon 实例在运行，若有则退出。"""
     my_pid = os.getpid()
 
     if _DAEMON_PID_PATH.exists():
@@ -424,9 +435,9 @@ def main() -> None:
     except Exception as e:
         logger.warning(f"[daemon] 索引刷新失败: {e}")
 
-    # ── 初始化 SessionManager ──────────────────────────────────────────────
+    # ── 初始化 SessionManager（定时任务优先绑定飞书 owner session，而非无出口的 cli default）
     mgr = get_session_manager(config)
-    session = mgr.get_or_create("cli", "default")
+    session = _get_boot_tasks_session(mgr, config)
 
     # ── 初始化并启动 PlatformManager ──────────────────────────────────────
     from src.platforms.manager import PlatformManager
@@ -455,10 +466,10 @@ def main() -> None:
     _heartbeat_mgr.start()
     logger.info("[daemon] 心跳已启动")
 
-    _register_tasks(session)
-
     load_skill_scripts()
     logger.info("[daemon] skill scripts 已加载")
+
+    _register_tasks(session)
 
     old_pid, is_recovery = _check_restart_flag()
     if is_recovery:
@@ -567,7 +578,7 @@ def _restore_daemon(pm, mgr) -> None:
         _shutdown.set()
         return
 
-    session = mgr.get_or_create("cli", "default")
+    session = _get_boot_tasks_session(mgr, config)
 
     feishu_cfg = config.get("feishu", {})
     if feishu_cfg.get("app_id") and feishu_cfg.get("app_secret"):
@@ -591,9 +602,9 @@ def _restore_daemon(pm, mgr) -> None:
     _heartbeat_mgr.start()
     logger.info("[daemon] 心跳已恢复")
 
-    _register_tasks(session)
     load_skill_scripts()
     logger.info("[daemon] skill scripts 已加载")
+    _register_tasks(session)
 
     from src.feishu.client import FeishuClient
     owner_chat_id = config.get("feishu", {}).get("owner_chat_id", "").strip()

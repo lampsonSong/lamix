@@ -12,6 +12,8 @@ from src.durable import SESSION_ONLY_TOOLS
 
 # Rerunning a tool whose previous attempt already ran can duplicate external effects.
 TOOL_UNCERTAIN = 'ToolSideEffectUncertain'
+# Cap tool result payload BEFORE it enters Temporal ActivityTaskCompleted history.
+MAX_ACTIVITY_TOOL_OUTPUT_CHARS = 8000
 
 
 @contextmanager
@@ -86,18 +88,28 @@ def decide(data: dict) -> dict:
     from src.core.session import build_llm_clients
     from src.core.agent import Agent
     from dataclasses import asdict
+    input_messages = list(data['messages'])
     with _heartbeat_pulse(details={'stage': 'model'}):
         # 后台任务也要能 fallback：以前这里只建主模型（Agent(llm, adapter)），主模型限流 / 超时就整条链失败
         # （12-30 GLM 周限额后 bg_182927_* 两条任务第一轮 decide 就死）。
         config = load_config()
         primary_llm, primary_adapter, primary_name, _cw, llm_clients = build_llm_clients(config, channel=data['channel'])
         fallback_models = [(cw['llm'], cw['adapter']) for name, cw in llm_clients.items() if name != primary_name]
-        primary_llm.messages = data['messages']
+        primary_llm.messages = list(input_messages)
         agent = Agent(primary_llm, primary_adapter, fallback_models=fallback_models)
         response = agent._chat_with_fallback(tools=_schemas(bool(data.get('final'))))
     parsed = agent.adapter.parse_response(response)
-    return {'messages': agent.llm.messages + [response.choices[0].message.model_dump(exclude_none=True)],
-            'calls': [asdict(c) for c in parsed.tool_calls], 'content': parsed.content or ''}
+    assistant_msg = response.choices[0].message.model_dump(exclude_none=True)
+    # Slim return payload: only return assistant_message (~1KB) instead of echoing the full
+    # 300KB+ messages history back into ActivityTaskCompleted (cuts Temporal history growth in half).
+    out = {
+        'assistant_message': assistant_msg,
+        'calls': [asdict(c) for c in parsed.tool_calls],
+        'content': parsed.content or '',
+    }
+    if agent.llm.messages != input_messages:
+        out['sanitized_messages'] = agent.llm.messages
+    return out
 
 
 @activity.defn(name='lamix_tool')
@@ -133,7 +145,12 @@ async def execute_tool(call: dict) -> str:
         if proc.returncode:
             raise ApplicationError('Tool subprocess failed; inspect external state before retry',
                                    type=TOOL_UNCERTAIN, non_retryable=True)
-        return json.loads(output)['result']
+        raw_result = json.loads(output)['result']
+        if isinstance(raw_result, str) and len(raw_result) > MAX_ACTIVITY_TOOL_OUTPUT_CHARS:
+            omitted = len(raw_result) - MAX_ACTIVITY_TOOL_OUTPUT_CHARS
+            return (raw_result[:MAX_ACTIVITY_TOOL_OUTPUT_CHARS]
+                    + f'\n...[截断：原始结果 {len(raw_result)} 字符，已省略 {omitted} 字符]')
+        return raw_result
     finally:
         pulse.cancel()
         await asyncio.gather(pulse, return_exceptions=True)

@@ -7,7 +7,7 @@
 
 支持两种执行方式：
 - prompt: 自然语言提示，触发时注入 agent session
-- func: Python 函数引用（用于内置功能如自我审计）
+- func: Python 函数引用（用于内置功能如自我审计与目标对账循环）
 """
 
 from __future__ import annotations
@@ -58,5 +58,10 @@ def start() -> None:
 
 
 def shutdown() -> None:
-    """停止调度器。"""
-    get_scheduler().shutdown()
+    """停止调度器并释放单例（APScheduler BackgroundScheduler shutdown 后不可再次 start，必须重建）。"""
+    global _scheduler
+    if _scheduler is not None:
+        try:
+            _scheduler.shutdown()
+        finally:
+            _scheduler = None

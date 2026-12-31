@@ -1,4 +1,5 @@
 from datetime import timedelta
+import json
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError, is_cancelled_exception
@@ -20,16 +21,24 @@ NOTIFY_RETRY = RetryPolicy(maximum_attempts=1)
 FAILURE_NOTIFY_RETRY = RetryPolicy(initial_interval=timedelta(seconds=2),
                                    backoff_coefficient=2.0, maximum_attempts=3)
 
-# Step budget. The old default of 50 was used up by tasks that poll a long job
-# every couple of minutes: they died with nothing but a failure notice, losing
-# everything the agent had learned (T1/T2 on 2026-12-18). A task may override it
-# with task['max_steps'].
+# Step budget across the full Continue-As-New chain (tracked via task['step_offset']).
+# Previously DEFAULT_MAX_STEPS=200 was never reachable because every step wrote the full
+# messages list twice into Temporal history (decide input + decide output), growing
+# quadratically to >50MB at ~72 steps (~143 activities) where Temporal history-service
+# forcefully Terminated the workflow without running except/lamix_notify.
 DEFAULT_MAX_STEPS = 200
 # Start nudging the agent to wrap up this many steps before the hard limit.
 WRAP_UP_STEPS = 6
 # Trailing messages the final progress report sees; older tool output is dropped
 # so the report call fits even when the full history does not.
 WRAP_UP_CONTEXT_MESSAGES = 40
+
+# Continue-As-New thresholds: rollover well below Temporal's 50MB history limit & 512KB payload warning.
+CONTINUE_AS_NEW_HISTORY_BYTES = 25 * 1024 * 1024
+CONTINUE_AS_NEW_HISTORY_EVENTS = 2000
+CONTINUE_AS_NEW_STEPS_PER_RUN = 40
+MAX_CARRY_MESSAGES_BYTES = 240_000
+CARRY_TAIL_MESSAGES = 36
 
 WRAP_UP_NUDGE = ('⚠️ 系统提醒：这是后台任务，还剩 {left} 步就到步数上限。'
                  '不要再启动新的长耗时步骤；把手头这一步收尾，然后直接汇报：'
@@ -68,6 +77,55 @@ def _wrap_up_context(messages: list) -> list:
     return head + tail
 
 
+def _messages_byte_size(messages: list) -> int:
+    return len(json.dumps(messages, ensure_ascii=False).encode('utf-8'))
+
+
+def _compact_for_continue(messages: list, next_step: int) -> list:
+    """Keep Continue-As-New input well below Temporal's single-payload warning/error limit."""
+    if _messages_byte_size(messages) <= MAX_CARRY_MESSAGES_BYTES:
+        return messages
+    head = messages[:2]
+    body = messages[2:]
+    checkpoint = {
+        'role': 'user',
+        'content': (
+            f'[系统 Continue-As-New 续跑检查点：已完成前 {next_step} 步，早期工具输出已折叠以控制 history 体积。'
+            '请依据最近上下文及磁盘上已落盘的产物继续推进，不要重复执行已完成的步骤。]'
+        ),
+    }
+    for tail_len in (CARRY_TAIL_MESSAGES, 24, 14, 8):
+        candidate = head + [checkpoint] + _pairable(body[-tail_len:])
+        if _messages_byte_size(candidate) <= MAX_CARRY_MESSAGES_BYTES:
+            return candidate
+    return head + [checkpoint]
+
+
+def _should_continue_as_new(steps_in_run: int, max_steps_per_run: int = CONTINUE_AS_NEW_STEPS_PER_RUN) -> bool:
+    """Check Temporal server hint, history byte size, event count, and per-run step cap."""
+    if steps_in_run >= max_steps_per_run:
+        return True
+    try:
+        info = workflow.info()
+    except Exception:
+        return False
+    suggest_fn = getattr(info, 'is_continue_as_new_suggested', None)
+    if callable(suggest_fn) and suggest_fn():
+        return True
+    size_fn = getattr(info, 'get_current_history_size', None)
+    if callable(size_fn) and (size_fn() or 0) >= CONTINUE_AS_NEW_HISTORY_BYTES:
+        return True
+    len_fn = getattr(info, 'get_current_history_length', None)
+    if callable(len_fn) and (len_fn() or 0) >= CONTINUE_AS_NEW_HISTORY_EVENTS:
+        return True
+    return False
+
+
+def _is_continue_as_new_exc(exc: BaseException) -> bool:
+    continue_cls = getattr(workflow, 'ContinueAsNewError', None)
+    return continue_cls is not None and isinstance(exc, continue_cls)
+
+
 def _failure_text(task: dict, exc: BaseException) -> str:
     """Owner-facing failure notice; keeps the deepest cause, not the wrapper."""
     cause = exc
@@ -99,6 +157,10 @@ class AgentTaskWorkflow:
         try:
             return await self._drive(task)
         except BaseException as exc:
+            # Continue-As-New raises ContinueAsNewError (a BaseException): must propagate cleanly!
+            if _is_continue_as_new_exc(exc):
+                self.state = 'continued_as_new'
+                raise
             # A cancelled task was stopped on purpose: stay quiet.
             if is_cancelled_exception(exc):
                 self.state = 'cancelled'
@@ -110,10 +172,14 @@ class AgentTaskWorkflow:
             raise
 
     async def _drive(self, task: dict) -> str:
-        messages = task['messages']
+        messages = list(task['messages'])
         max_steps = int(task.get('max_steps') or DEFAULT_MAX_STEPS)
-        nudged = False
-        for self.step in range(max_steps):
+        step_offset = int(task.get('step_offset') or 0)
+        per_run_cap = int(task.get('continue_as_new_steps') or CONTINUE_AS_NEW_STEPS_PER_RUN)
+        nudged = bool(task.get('nudged') or False)
+        steps_in_run = 0
+
+        for self.step in range(step_offset, max_steps):
             left = max_steps - self.step
             if left <= WRAP_UP_STEPS and not nudged:
                 nudged = True
@@ -124,7 +190,12 @@ class AgentTaskWorkflow:
                 heartbeat_timeout=DECIDE_HEARTBEAT_TIMEOUT,
                 retry_policy=DECIDE_RETRY,
             )
-            messages = decision['messages']
+            if 'assistant_message' in decision:
+                base_msgs = decision.get('sanitized_messages')
+                messages = list(base_msgs if base_msgs is not None else messages) + [decision['assistant_message']]
+            else:
+                messages = decision['messages']
+
             if not decision['calls']:
                 result = decision['content']
                 self.state = 'notifying'
@@ -144,6 +215,18 @@ class AgentTaskWorkflow:
                     retry_policy=TOOL_RETRY,
                 )
                 messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output[:8000]})
+
+            steps_in_run += 1
+            if (self.step + 1) < max_steps and _should_continue_as_new(steps_in_run, per_run_cap):
+                next_task = {
+                    **task,
+                    'messages': _compact_for_continue(messages, self.step + 1),
+                    'step_offset': self.step + 1,
+                    'nudged': nudged,
+                    'continued_count': int(task.get('continued_count') or 0) + 1,
+                }
+                workflow.continue_as_new(next_task)
+
         return await self._report_progress(task, messages, max_steps)
 
     async def _report_progress(self, task: dict, messages: list, max_steps: int) -> str:

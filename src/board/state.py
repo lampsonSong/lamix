@@ -1,4 +1,4 @@
-"""汇总 /api/state：后台任务 / 进程 / lamix 定时任务 / 机器 / 探针 / 此刻活动。"""
+"""汇总 /api/state：目标层（goals）/ 后台任务 / 进程 / lamix 定时任务 / 机器 / 探针 / 此刻活动。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,20 @@ from src.board.tasks import collect_tasks, load_config, sh
 
 _PROBES: dict[str, tuple[float, str, str]] = {}
 _PROBES_LOCK = threading.Lock()
+
+# 已完成后台任务在看板保留 10 分钟；失败/被杀（terminated/failed/timed_out）保留 24 小时，绝不瞬间消失
+COMPLETED_RETENTION_SEC = 600
+ABNORMAL_RETENTION_SEC = 86400
+
+
+def _goals() -> list[dict[str, Any]]:
+    """目标层快照（~/.lamix/goals.json）：展示所有未完结目标及 24h 内完成的目标。"""
+    try:
+        from src.core.goals import GoalStore, list_goals_for_board
+        store = GoalStore(lamix_dir() / "goals.json")
+        return list_goals_for_board(store=store, recent_done_sec=86400)
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _scheduled() -> list[dict[str, Any]]:
@@ -39,8 +53,18 @@ def _scheduled() -> list[dict[str, Any]]:
             cron = ""
             if x.get("task_type") == "cron":
                 cron = f"{num(x.get('cron_hour'))!s}:{int(num(x.get('cron_minute')) or 0):02d} {x.get('cron_day_of_week') or ''}".strip()
-            out.append({"id": tid, "desc": (x.get("description") or "")[:80], "type": x.get("task_type"), "interval": num(x.get("interval_seconds")),
-                        "cron": cron, "next": (x.get("next_run") or "")[:19].replace("T", " "), "fired": num(x.get("fired")), "max_fires": num(x.get("max_fires"))})
+            func_args = x.get("func_args") or {}
+            out.append({
+                "id": tid,
+                "desc": (x.get("description") or "")[:80],
+                "type": x.get("task_type"),
+                "interval": num(x.get("interval_seconds")),
+                "cron": cron,
+                "next": (x.get("next_run") or "")[:19].replace("T", " "),
+                "fired": num(x.get("fired")),
+                "max_fires": num(x.get("max_fires")),
+                "goal_id": func_args.get("_goal_id") if isinstance(func_args, dict) else None,
+            })
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -64,7 +88,7 @@ def _machine(procs: list[str]) -> dict[str, Any]:
 
 def _probes(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     out = []
-    for pr in cfg.get("probes", []):   # 探针命令来自本机 board_tasks.json（0600，用户自己的）：缓存键含命令摘要，改了命令不会吃旧值
+    for pr in cfg.get("probes", []):
         label, cmd, cache = pr.get("label", "probe"), pr.get("cmd", ""), int(pr.get("cache_sec", 300))
         if not cmd or not isinstance(cmd, str):
             continue
@@ -152,7 +176,7 @@ def _activity() -> dict[str, Any]:
     for t in snap.get("turns", [])[:6]:
         turns.append({"ts": t.get("ts"), "channel": t.get("channel"), "duration": t.get("duration"), "tools": t.get("tools"), "preview": t.get("preview", "")})
     busy_since = snap.get("busy_since")
-    busy = bool(snap.get("busy")) and (now - float(snap.get("updated", 0)) < 120)   # daemon 停了就不算在忙
+    busy = bool(snap.get("busy")) and (now - float(snap.get("updated", 0)) < 120)
     return {"busy": busy,
             "busy_since": time.strftime("%H:%M:%S", time.localtime(busy_since)) if (busy and busy_since) else None,
             "busy_elapsed": int(now - busy_since) if (busy and busy_since) else 0,
@@ -161,7 +185,7 @@ def _activity() -> dict[str, Any]:
 
 
 def _background_info() -> dict[str, Any]:
-    """daemon 提交后台任务时落的说明（~/.lamix/background_tasks.json）；旧任务没有就空。"""
+    """daemon 提交后台任务时落的说明与对账回写终态（~/.lamix/background_tasks.json）。"""
     try:
         p = lamix_dir() / "background_tasks.json"
         return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
@@ -169,9 +193,34 @@ def _background_info() -> dict[str, Any]:
         return {}
 
 
-def _background(max_rows: int = 20) -> list[dict[str, Any]]:
-    """Temporal 后台任务（/background、background_submit 提交的）：只读连接 Temporal 列 workflow，拿运行中的和 10 分钟内刚结束的。
-    连不上 / 没启用就返回 []（不能影响 /api/state）。"""
+def _should_display_closed_bg(
+    status: str,
+    closed_age: int | None,
+    goal_id: str | None,
+    active_goal_ids: set[str],
+) -> bool:
+    """决定已结束的 Temporal workflow 是否仍在看板展示（独立纯函数便于单测）。
+
+    修复旧版严重 bug：旧版用 start_time 算 age < 600，导致跑了 21 分钟后被 Terminated 的任务
+    在死亡瞬间 age=1260 >= 600 直接从看板消失！
+    现在统一按 close_time 算 closed_age：
+    - 关联目标尚未完成（goal_id in active_goal_ids）→ 始终保留展示；
+    - 异常终态（terminated / failed / timed_out）→ 保留 24 小时；
+    - 正常完成 / 主动取消 → 保留 10 分钟。
+    """
+    if status == "continued_as_new":
+        return False
+    if goal_id and goal_id in active_goal_ids:
+        return True
+    if closed_age is None:
+        return False
+    if status in ("terminated", "failed", "timed_out"):
+        return closed_age < ABNORMAL_RETENTION_SEC
+    return closed_age < COMPLETED_RETENTION_SEC
+
+
+def _background(max_rows: int = 20, active_goal_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    """Temporal 后台任务：列运行中、10 分钟内正常结束、24 小时内异常结束或关联未完结目标的任务。"""
     try:
         import asyncio
         from src.core.config import load_config
@@ -182,6 +231,7 @@ def _background(max_rows: int = 20) -> list[dict[str, Any]]:
         address = tcfg.get("address", "localhost:7233")
         namespace = tcfg.get("namespace", "default")
         queue = tcfg.get("task_queue", "lamix-background")
+        open_goals = active_goal_ids or set()
 
         async def _run():
             from temporalio.client import Client
@@ -192,15 +242,23 @@ def _background(max_rows: int = 20) -> list[dict[str, Any]]:
             async for item in client.list_workflows(f'TaskQueue = "{queue}" AND WorkflowType = "AgentTaskWorkflow"', page_size=50):
                 st = item.status.name.lower()
                 local_start = item.start_time.astimezone() if item.start_time else None
-                row = {"task_id": item.id, "status": st, "prompt": "", "started_at": local_start.strftime("%H:%M") if local_start else "",
-                       "age": int(now - item.start_time.timestamp()) if item.start_time else None}
                 meta = info.get(item.id) or {}
-                row["prompt"] = (meta.get("description") or meta.get("prompt") or "")[:90]
-                row["platform"] = meta.get("platform", "")
+                gid = meta.get("goal_id")
+                elapsed = int(now - item.start_time.timestamp()) if item.start_time else None
+                closed_age = int(now - item.close_time.timestamp()) if item.close_time else None
+                row = {
+                    "task_id": item.id,
+                    "status": st,
+                    "goal_id": gid,
+                    "close_reason": meta.get("close_reason") or "",
+                    "prompt": (meta.get("description") or meta.get("prompt") or "")[:90],
+                    "platform": meta.get("platform", ""),
+                    "started_at": local_start.strftime("%H:%M") if local_start else "",
+                    "age": elapsed if st == "running" else closed_age,
+                }
                 if st == "running":
                     rows.append(row)
-                elif row["age"] is not None and row["age"] < 600 and item.close_time:
-                    row["age"] = int(now - item.close_time.timestamp())
+                elif _should_display_closed_bg(st, closed_age, gid, open_goals):
                     rows.append(row)
                 if len(rows) >= max_rows:
                     break
@@ -232,6 +290,18 @@ def collect_state() -> dict[str, Any]:
         act = _activity()
     except Exception as exc:  # noqa: BLE001
         act = {"busy": False, "busy_since": None, "busy_elapsed": 0, "events": [], "turns": [], "last_event_age": 99999, "error": type(exc).__name__}
-    bg = _background()
-    return {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "tasks": tasks, "background": bg, "processes": plist, "scheduled": _scheduled(), "machine": _machine(procs),
-            "ports": ports, "probes": _probes(cfg), "activity": act}
+    goals = _goals()
+    active_gids = {str(g["goal_id"]) for g in goals if g.get("status") not in ("done", "cancelled")}
+    bg = _background(active_goal_ids=active_gids)
+    return {
+        "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "goals": goals,
+        "tasks": tasks,
+        "background": bg,
+        "processes": plist,
+        "scheduled": _scheduled(),
+        "machine": _machine(procs),
+        "ports": ports,
+        "probes": _probes(cfg),
+        "activity": act,
+    }

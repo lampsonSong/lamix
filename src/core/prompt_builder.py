@@ -4,7 +4,7 @@ Lamix system prompt 分层加载：
 
 Layer 1    Identity        - MEMORY.md（Agent 人格与行为准则）
 Layer 1.5  User            - USER.md（用户画像与偏好，多用户基础）
-Layer 2    Tool Guidance   - 记忆指引 + Skills 索引 + 工具使用规范
+Layer 2    Tool Guidance   - 记忆指引 + Skills 索引 + 工具使用规范（含目标驱动契约）
 Layer 3    Project Index   - 动态扫描 projects/*.md 生成项目列表
 Layer 4    Model Guidance  - 模型适配指引（如 GLM tool_calls 提示）
 Layer 5    Channel Context - 消息来源标识（非 CLI 时注入）
@@ -63,6 +63,10 @@ MEMORY_GUIDANCE = (
 ACTION_GUIDANCE = (
     "完成任务后考虑沉淀为 skill；过时的 skill 及时更新。\n"
     "执行任务时用工具行动，不要只描述意图；聊天/确认等场景直接回复即可。\n"
+    "目标驱动契约：凡涉及交付物或长耗时链路（出报告/训练模型/拉数据/跨任务协作），先用 goal_manage(action='create') "
+    "登记目标与可机器校验的 dod（file_exists / text_match / json_assertion / glob_count / probe_cmd），"
+    "再提交 background_submit(goal_id=...)、task_schedule(goal_id=...) 或用 goal_manage(action='bind_task', kind='shell') "
+    "绑定脱离终端的进程；daemon 内置 60s 对账器会自动盯存活、窄任务重提与走交付闸门，无需手写轮询看护任务。\n"
     "汇报纪律：任务完成时若已通过 feishu_send 发送汇报卡片，最终回复只许一句极简确认"
     "（如「已完成，详见上方卡片」，不超过 20 字），禁止复述卡片内容或数据——"
     "最终回复会自动推送到会话，复述会导致用户收到两条同内容消息。"
@@ -125,17 +129,12 @@ _SKILL_ENTRY_FILE = "SKILL.md"
 
 
 def _scan_skills_dir() -> list[dict[str, Any]]:
-    """扫描 skills/ 目录，返回所有 skill 条目。
-
-    双层优先：skills/<name>/SKILL.md
-    向后兼容：skills/<name>.md（等价于 skills/<name>/SKILL.md）
-    """
+    """扫描 skills/ 目录，返回所有 skill 条目。"""
     if not SKILLS_DIR.exists():
         return []
 
     entries: list[dict[str, Any]] = []
 
-    # 优先：双层目录结构 skills/<name>/SKILL.md
     for skill_dir in sorted(SKILLS_DIR.iterdir()):
         if not skill_dir.is_dir():
             continue
@@ -152,11 +151,9 @@ def _scan_skills_dir() -> list[dict[str, Any]]:
                 "is_legacy": False,
             })
 
-    # 向后兼容：平铺单文件 skills/<name>.md
     for md_file in sorted(SKILLS_DIR.rglob("*.md")):
         if ".archived" in str(md_file):
             continue
-        # 如果同名目录已存在，跳过（双层优先）
         dir_path = SKILLS_DIR / md_file.stem
         if dir_path.is_dir():
             continue
@@ -196,7 +193,6 @@ def _skill_entry_fingerprint(entries: list[dict[str, Any]]) -> frozenset[tuple[s
     for e in entries:
         try:
             items.append((str(e["path"].resolve()), e["path"].stat().st_mtime))
-            # 子目录也加入指纹
             skill_dir = e["path"].parent
             for subdir in skill_dir.iterdir():
                 if subdir.is_dir() and not subdir.name.startswith("."):
@@ -221,11 +217,7 @@ def _skills_mtime_fingerprint(paths: list[Path]) -> frozenset[tuple[str, float]]
 
 
 def build_skills_index() -> str:
-    """扫描 skills/ 目录，生成注入 system prompt 的技能目录块。
-
-    双层结构优先：skills/<name>/SKILL.md
-    向后兼容平铺：skills/<name>.md
-    """
+    """扫描 skills/ 目录，生成注入 system prompt 的技能目录块。"""
     global _skills_index_cache
     entries = _scan_skills_dir()
     if not entries:
@@ -257,7 +249,6 @@ def build_skills_index() -> str:
             name = e["name"]
             desc = ""
 
-        # 子项摘要
         if sub_items:
             parts = []
             for subdir, items in sub_items.items():
@@ -271,9 +262,6 @@ def build_skills_index() -> str:
     text = "\n".join(lines)
     _skills_index_cache = (key, text)
     return text
-
-
-# ── 遗留：保持旧的 glob 路径函数（供外部如 indexer 调用） ──────────────────
 
 
 def _skill_md_paths_under_skills() -> list[Path]:
@@ -310,7 +298,6 @@ def _extract_project_info(path: Path) -> tuple[str, str]:
     except OSError:
         return path.stem, ""
 
-    # 取第一行作为名字（去掉 # 号）
     name = ""
     for line in raw.splitlines():
         stripped = line.strip()
@@ -320,7 +307,6 @@ def _extract_project_info(path: Path) -> tuple[str, str]:
     if not name:
         name = path.stem
 
-    # 用 frontmatter 解析器跳过 meta，从 body 取第一段描述
     _meta, body = _parse_frontmatter(raw)
     for line in body.splitlines():
         stripped = line.strip()
@@ -385,11 +371,7 @@ def _format_archived_entry(md_file: Path) -> str:
 
 
 def _load_archived_entry(archive_dir: Path, name: str) -> str:
-    """从 .archived/ 回退读取条目内容（归档 ≠ 不可用）。
-
-    2026-11-18：归档判据修好后，projects/info 会真的开始被扫进 .archived/。
-    若归档即「查不到」，知识等于丢了——这里保留按名读取能力并标注已归档。
-    """
+    """从 .archived/ 回退读取条目内容（归档 ≠ 不可用）。"""
     if not name or not archive_dir.exists():
         return ""
     candidates = sorted(archive_dir.glob("*.md"))
@@ -410,14 +392,11 @@ def load_project_context(name: str) -> str:
     if not PROJECTS_DIR.exists():
         return f"[项目目录不存在：{PROJECTS_DIR}]"
 
-    # 精确匹配
     for md_file in PROJECTS_DIR.glob("*.md"):
         if md_file.stem.lower() == name.lower():
             try:
                 content = md_file.read_text(encoding="utf-8").strip()
                 if content:
-                    # 更新 last_used_at + 记录真实读取信号
-                    # （2026-11-18：归档计时器只认真实读取，写入/治理重写不再重置它）
                     from datetime import date
                     _update_project_last_used(md_file, str(date.today()))
                     memory_usage.mark_read(PROJECTS_DIR.parent, "projects", md_file.stem)
@@ -425,7 +404,6 @@ def load_project_context(name: str) -> str:
             except OSError:
                 pass
 
-    # 模糊匹配
     for md_file in PROJECTS_DIR.glob("*.md"):
         if name.lower() in md_file.stem.lower():
             try:
@@ -490,7 +468,6 @@ def build_info_index() -> str:
             desc = str(meta.get("description", ""))
         else:
             name = p.stem
-            # 取第一段非空内容作为描述
             desc = ""
             for line in p.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
@@ -505,11 +482,7 @@ def build_info_index() -> str:
 
 
 def _update_info_last_used(path: Path, date_str: str) -> None:
-    """记录 info 文件的 last_used_at（读取即使用）。
-
-    2026-10-27：info 层此前完全没有使用信号——只有 mtime，无法区分「冷门但有效」
-    和「已废弃」。读取即写回 last_used_at 后，30 天未读才会被归档。
-    """
+    """记录 info 文件的 last_used_at（读取即使用）。"""
     try:
         raw = path.read_text(encoding="utf-8")
         meta, body = _parse_frontmatter(raw)
@@ -532,23 +505,19 @@ def load_info(name: str) -> str:
     if not INFO_DIR.exists():
         return f"[info 目录不存在：{INFO_DIR}]"
 
-    # 精确匹配
     for md_file in INFO_DIR.glob("*.md"):
         if md_file.stem.lower() == name.lower():
             try:
                 content = md_file.read_text(encoding="utf-8").strip()
-                # 去掉 frontmatter
                 _meta, body = _parse_frontmatter(content)
                 if body.strip():
                     _update_info_last_used(md_file, str(date.today()))
-                    # 真实读取信号（2026-11-18）：归档计时器只认真实读取
                     memory_usage.mark_read(INFO_DIR.parent, "info", md_file.stem)
                     return body.strip()
                 return content
             except OSError:
                 pass
 
-    # 模糊匹配
     for md_file in INFO_DIR.glob("*.md"):
         if name.lower() in md_file.stem.lower():
             try:
@@ -556,7 +525,6 @@ def load_info(name: str) -> str:
                 _meta, body = _parse_frontmatter(content)
                 if body.strip():
                     _update_info_last_used(md_file, str(date.today()))
-                    # 真实读取信号（2026-11-18）：归档计时器只认真实读取
                     memory_usage.mark_read(INFO_DIR.parent, "info", md_file.stem)
                     return body.strip()
                 return content
@@ -615,7 +583,6 @@ def load_identity() -> str:
 
 # ── User ──────────────────────────────────────────────────────────────────────
 
-# 硬编码的默认值（不可用户配置）
 _IDENTITY_DEFAULTS = {
     "你是 Lamix。",
     "你是 Lamix",
@@ -635,11 +602,7 @@ _fallback_identity = "\n".join([
 
 
 def load_user() -> str:
-    """加载 ~/.lamix/USER.md，不存在则从模板复制后读取。
-
-    超过 2000 字符时，内容仍会加载（不截断），但会在头部插入警告，
-    同时尝试通过飞书通知用户处理。
-    """
+    """加载 ~/.lamix/USER.md，不存在则从模板复制后读取。"""
     _ensure_user_file()
     if not USER_PATH.exists():
         return ""
@@ -652,7 +615,6 @@ def load_user() -> str:
                 f"⚠ USER.md 已达 {len(content)} 字符（上限 {USER_MD_MAX_LENGTH}），"
                 "请精简内容，删除过时或冗余条目。"
             )
-            # 尝试飞书通知（daemon 场景）
             _notify_user_md_oversize(len(content))
             return warning + "\n\n" + content
         return content
@@ -671,14 +633,12 @@ def _notify_user_md_oversize(length: int) -> None:
             return
     except Exception:
         pass
-    # fallback: 打印到 stderr（CLI 场景）
     import sys
     print(warning, file=sys.stderr)
 
 
 def build_model_guidance(model: str) -> list[str]:
     """根据模型返回对应指引（目前仅做占位符扩展）。"""
-    # TODO: 可扩展为按模型注入特定提示，如 GLM 的 tool_calls 格式要求
     return []
 
 
@@ -731,7 +691,6 @@ class PromptBuilder:
         if skills_block.strip():
             l2.append(skills_block)
         l2.append(ACTION_GUIDANCE)
-        # Tool Groups 索引（仅未激活的组）
         tool_groups_block = build_tool_groups_index()
         if tool_groups_block:
             l2.append(tool_groups_block)
@@ -757,7 +716,6 @@ class PromptBuilder:
         return "\n\n".join(layer for layer in layers if layer.strip())
 
 
-# ── 一次性清理旧 index 文件（2025-05 前无 .index_cache）────────────────────
 def _cleanup_old_index_files():
     """删除旧的 .index 文件（已被 frozenset 缓存取代）。"""
     for dir_path in (SKILLS_DIR, PROJECTS_DIR, INFO_DIR):

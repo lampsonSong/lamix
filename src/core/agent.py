@@ -402,6 +402,8 @@ class Agent:
         fatal_models: set[str] = set()
         last_error: Exception | None = None
         attempt = 0
+        # 每个模型最后一次失败原因：聚合报错要列出全部，不能只带链尾（否则主模型超时会被误读成 fallback 额度问题）
+        failures: dict[str, str] = {}
 
         for attempt in range(len(self.FULL_CHAIN_BACKOFF) + 1):
             if attempt > 0:
@@ -441,6 +443,7 @@ class Agent:
                     raise
                 except (LLMFatalError, LLMRateLimitError, LLMRetryableError) as e:
                     last_error = e
+                    failures[self.llm.model] = f"{type(e).__name__}: {str(e)[:160]}"
                     # 写 llm_error trace + 错误日志
                     if self.session_id:
                         _session_store.write_llm_error_trace(
@@ -517,6 +520,7 @@ class Agent:
                     raise
                 except (LLMFatalError, LLMRateLimitError, LLMRetryableError) as e:
                     last_error = e
+                    failures[fb_llm.model] = f"{type(e).__name__}: {str(e)[:160]}"
                     if isinstance(e, LLMFatalError):
                         fatal_models.add(fb_llm.model)
                     else:
@@ -545,8 +549,10 @@ class Agent:
                 break
 
         if last_error is not None:
+            detail = "；".join(f"{m} → {r}" for m, r in failures.items()) or str(last_error)[:200]
             raise LLMFatalError(
                 f"所有模型（含 fallback）均调用失败（已尝试 {attempt + 1} 轮）: {last_error}"
+                f" ｜各模型失败原因: {detail}"
             ) from last_error
         raise LLMFatalError("所有模型（含 fallback）均调用失败")
 
