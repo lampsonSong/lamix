@@ -10,12 +10,16 @@ import json
 from typing import Any
 
 from src.core.goals import (
+    DOD_USAGE_EXAMPLE,
     KIND_SCHEDULED,
     KIND_SHELL,
     KIND_TEMPORAL,
+    GoalStore,
     evaluate_dod,
     format_goals_report,
     get_goal_store,
+    looks_like_deliverable_goal,
+    validate_dod_spec,
 )
 
 GOAL_MANAGE_SCHEMA: dict[str, Any] = {
@@ -24,8 +28,10 @@ GOAL_MANAGE_SCHEMA: dict[str, Any] = {
         "name": "goal_manage",
         "description": (
             "管理持久化目标（Goal）及其机器可检查的完成判据（DoD）。"
-            "伙伴设定交付型目标（出报告/训模型/拉数据/长链路）时，必须先 create 目标与 dod，再把后台任务、"
-            "定时任务或脱离终端的 shell 链 bind_task 到该 goal_id；交付前用 check_dod / complete 过交付闸门。"
+            "【硬规则】凡涉及交付物或长耗时链路（出报告/训模型/拉数据/评测/部署），必须先 create(deliverable=true, dod={...}) "
+            "登记至少一条可机器校验的 dod.checks，严禁用 deliverable=false 或空 dod 绕过；"
+            "再把后台任务、定时任务或脱离终端的 shell 链 bind_task 到该 goal_id；"
+            "目标未 done/cancelled 前禁止 task_cancel 取消绑定执行器；交付前用 check_dod / complete 过交付闸门。"
         ),
         "parameters": {
             "type": "object",
@@ -49,13 +55,16 @@ GOAL_MANAGE_SCHEMA: dict[str, Any] = {
                 },
                 "deliverable": {
                     "type": "boolean",
-                    "description": "是否为交付型目标（交付型目标未通过 DoD 严禁标记 done）",
+                    "description": (
+                        "是否为交付型目标（默认为 true 且必填 dod.checks；交付型或含产出/训练/报告/评测特征的目标严禁设 false 绕过 DoD）"
+                    ),
                 },
                 "dod": {
                     "type": "object",
                     "description": (
-                        "机器检查的完成判据：{mode: 'all'|'any', checks: [...]}。"
-                        "支持 type: file_exists | text_match | json_assertion | glob_count | probe_cmd"
+                        "机器检查的完成判据（create 交付型目标时必填）：{mode: 'all'|'any', checks: [...]}。"
+                        "支持 type: file_exists（path）/ text_match（path）/ json_assertion（path, rules）/ "
+                        "glob_count（pattern）/ probe_cmd（argv）"
                     ),
                 },
                 "prerequisite_dod": {
@@ -151,6 +160,106 @@ def current_owner_context() -> dict[str, Any]:
     return owner
 
 
+def check_task_cancel_guard(
+    task_id: str,
+    *,
+    store: GoalStore | None = None,
+    force: bool = False,
+    reason: str = "",
+) -> tuple[bool, str]:
+    """task_cancel 目标护栏：拦截取消仍绑定在未完成 Goal 上的执行器，并识别反复手动接管模式。
+
+    返回 (allowed, message)：
+    - 若 task_id 未绑定任何活跃（非 done/cancelled）目标，返回 (True, "")；
+    - 若绑定了未完成目标且 force=False，拒绝取消并记录手动取消尝试；
+    - 若同一目标累计取消尝试 >= 2 次，额外触发「反复手动取消执行器/手动轮询」强告警。
+    """
+    tid = (task_id or "").strip()
+    if not tid:
+        return True, ""
+
+    st = store or get_goal_store()
+    active_goals = st.find_active_goals_for_task(tid)
+    if not active_goals:
+        return True, ""
+
+    goal_lines: list[str] = []
+    max_cancel_count = 0
+    for g in active_goals:
+        gid = str(g.get("goal_id") or "")
+        cnt, updated = st.record_cancel_attempt(gid, tid, blocked=(not force), note=reason)
+        max_cancel_count = max(max_cancel_count, cnt)
+        target = updated or g
+        dod_summary = (target.get("last_dod_result") or {}).get("summary") or ""
+        if not dod_summary:
+            n_checks = len((target.get("dod") or {}).get("checks") or [])
+            dod_summary = f"DoD 检查项 {n_checks} 条未通过" if n_checks else "尚未完结"
+        goal_lines.append(
+            f"  - {gid} ({target.get('title', gid)}) | status={target.get('status')} | {dod_summary}"
+        )
+
+    repeated_alert = ""
+    if max_cancel_count >= 2:
+        repeated_alert = (
+            f"\n🚨 [反复手动接管告警] 检测到对同一未完成目标已连续 {max_cancel_count} 次尝试手动取消执行器！"
+            "严禁通过「取消定时/后台执行器 + shell/sleep 手动轮询」接管长任务——模型离线或跨会话会立即断链。"
+            "请保持执行器由 daemon 60s 对账器托管；若执行策略有误，请更新目标/绑定新执行器而非删掉看护。"
+        )
+
+    if not force:
+        msg = (
+            f"⛔ [目标护栏拦截] 拒绝取消任务 '{tid}'：该执行器仍绑定在未完成目标上：\n"
+            + "\n".join(goal_lines)
+            + "\n原因：目标尚未达到 done 或 cancelled，严禁手动取消绑定执行器或改为会话内 shell/sleep 轮询。"
+            "\n合规操作：\n"
+            "  1) 保持执行器运行，交由 daemon 60s 对账器自动盯存活与窄任务重提；\n"
+            "  2) 若目标确实不再需要，请先调用 goal_manage(action='cancel', goal_id='<目标ID>') 取消目标，再执行 task_cancel。"
+            + repeated_alert
+        )
+        return False, msg
+
+    warn = (
+        f"⚠️ [目标护栏强警告] 你强制取消了仍绑定在未完成目标上的执行器 '{tid}'：\n"
+        + "\n".join(goal_lines)
+        + "\n对账器不会停止盯护该目标，下一轮将按策略重新派发执行器。"
+        + repeated_alert
+    )
+    return True, warn
+
+
+def install_task_cancel_guard() -> bool:
+    """将目标护栏挂载到 task_scheduler_tool.run_cancel（覆盖 task_cancel 与 task_schedule(cancel)，幂等）。"""
+    try:
+        from src.tools import task_scheduler_tool as tst
+    except Exception:  # noqa: BLE001
+        return False
+
+    orig = getattr(tst, "run_cancel", None)
+    if orig is None:
+        return False
+    if getattr(orig, "_lamix_goal_cancel_guard", False):
+        return True
+
+    def _guarded_run_cancel(params: dict[str, Any]) -> str:
+        task_id = (params.get("task_id") or "").strip()
+        if task_id:
+            allowed, msg = check_task_cancel_guard(
+                task_id,
+                force=bool(params.get("force", False)),
+                reason=str(params.get("reason") or params.get("note") or ""),
+            )
+            if not allowed:
+                return msg
+            if msg:
+                return f"{msg}\n{orig(params)}"
+        return orig(params)
+
+    _guarded_run_cancel._lamix_goal_cancel_guard = True  # type: ignore[attr-defined]
+    _guarded_run_cancel._lamix_orig_run_cancel = orig  # type: ignore[attr-defined]
+    tst.run_cancel = _guarded_run_cancel
+    return True
+
+
 def run_goal_manage(params: dict[str, Any]) -> str:
     action = (params.get("action") or "").strip()
     store = get_goal_store()
@@ -159,10 +268,40 @@ def run_goal_manage(params: dict[str, Any]) -> str:
         title = (params.get("title") or "").strip()
         if not title:
             return "[错误] create 需要提供 title"
+        objective = (params.get("objective") or title).strip()
+        raw_gid = (params.get("goal_id") or "").strip()
+        existing = store.get_goal(raw_gid) if raw_gid else None
+        existing_has_dod = bool(existing and (existing.get("dod") or {}).get("checks"))
+
         dod = params.get("dod")
         deliverable = params.get("deliverable")
-        if deliverable and (not isinstance(dod, dict) or not dod.get("checks")):
-            return "[错误] 交付型目标（deliverable=true）必须同时提供至少一条可机器检查的 dod.checks"
+
+        if dod is not None:
+            dod_ok, dod_err = validate_dod_spec(dod)
+            if not dod_ok:
+                return f"[错误] dod 格式无效：{dod_err}\n{DOD_USAGE_EXAMPLE}"
+            has_valid_dod = True
+        else:
+            has_valid_dod = False
+
+        if not has_valid_dod and not existing_has_dod:
+            if deliverable is True:
+                return (
+                    "[错误] 交付型目标（deliverable=true）必须提供至少一条可机器校验的 dod.checks。\n"
+                    f"{DOD_USAGE_EXAMPLE}"
+                )
+            if deliverable is None:
+                return (
+                    "[错误] 创建目标必须提供至少一条可机器校验的 dod.checks（默认按交付型目标校验；"
+                    "禁止通过省略 deliverable 或 dod 创建空壳目标）。\n"
+                    f"{DOD_USAGE_EXAMPLE}"
+                )
+            if deliverable is False and looks_like_deliverable_goal(title, objective):
+                return (
+                    "[错误] 检测到交付物/长耗时链路任务特征，禁止通过 deliverable=false 绕过 DoD 校验！"
+                    "请改为 deliverable=true 并提供可机器校验的 dod.checks。\n"
+                    f"{DOD_USAGE_EXAMPLE}"
+                )
 
         policy: dict[str, int] = {}
         if params.get("max_retries") is not None:
@@ -172,8 +311,8 @@ def run_goal_manage(params: dict[str, Any]) -> str:
 
         goal = store.create_goal(
             title=title,
-            goal_id=params.get("goal_id"),
-            objective=params.get("objective") or title,
+            goal_id=raw_gid or None,
+            objective=objective,
             dod=dod,
             prerequisite_dod=params.get("prerequisite_dod"),
             delivery_prompt=params.get("delivery_prompt") or "",
@@ -183,10 +322,16 @@ def run_goal_manage(params: dict[str, Any]) -> str:
             policy=policy or None,
         )
         n_checks = len((goal.get("dod") or {}).get("checks") or [])
+        warn_line = ""
+        if n_checks == 0:
+            warn_line = (
+                "\n⚠️ 警告：当前目标未配置 dod.checks，对账器无法自动验收完成态；"
+                "若该任务会产生文件/指标/日志完成标记，请尽快补充 dod.checks。"
+            )
         return (
             f"✅ 目标已持久化: {goal['goal_id']}\n"
             f"标题: {goal['title']}\n"
-            f"状态: {goal['status']} | 交付型: {goal['deliverable']} | DoD 检查项: {n_checks} 条\n"
+            f"状态: {goal['status']} | 交付型: {goal['deliverable']} | DoD 检查项: {n_checks} 条{warn_line}\n"
             f"下一步: 提交任务时传入 goal_id='{goal['goal_id']}'（或用 bind_task 绑定 shell 链）。"
         )
 
@@ -212,7 +357,13 @@ def run_goal_manage(params: dict[str, Any]) -> str:
             )
         except KeyError as exc:
             return f"[错误] {exc}"
-        return f"✅ 已将任务 {tid} (kind={kind}) 绑定到目标 {gid}（当前状态: {goal['status']}）"
+        cancel_warn = ""
+        if int(goal.get("manual_cancel_count") or 0) >= 2:
+            cancel_warn = (
+                f"\n⚠️ 提醒：该目标此前已记录 {goal['manual_cancel_count']} 次手动取消执行器尝试，"
+                "请保持新绑定的执行器由对账器持续托管，严禁再次手动取消并改用 shell/sleep 轮询。"
+            )
+        return f"✅ 已将任务 {tid} (kind={kind}) 绑定到目标 {gid}（当前状态: {goal['status']}）{cancel_warn}"
 
     if action == "check_dod":
         gid = (params.get("goal_id") or "").strip()
@@ -279,3 +430,7 @@ TOOL_SCHEMA = GOAL_MANAGE_SCHEMA
 
 def TOOL_RUNNER(params: dict[str, Any]) -> str:
     return run_goal_manage(params)
+
+
+# 模块加载时自动挂载 task_cancel 目标护栏（tools.py 启动即导入本模块）
+install_task_cancel_guard()

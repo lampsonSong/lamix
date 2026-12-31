@@ -86,6 +86,25 @@ def current_session():
     return getattr(session_tool, "_current_session", None)
 
 
+def _precheck_goal_binding(params: dict[str, Any]) -> str:
+    """提交前预检 goal 绑定条件；返回空串表示可提交，否则返回错误说明。
+
+    只做「提交前就能确定会失败」的检查（goal_id 不存在、dod 结构不合法），
+    避免任务先跑起来才发现绑不上 goal、变成无保护的孤儿任务。
+    """
+    from src.core.goals import get_goal_store, validate_dod_spec
+
+    raw_gid = (params.get("goal_id") or "").strip()
+    if raw_gid and not get_goal_store().get_goal(raw_gid):
+        return f"goal_id={raw_gid!r} 不存在（请先 goal_manage(action='create')，或去掉 goal_id 让系统自动创建）"
+    dod = params.get("dod") if isinstance(params.get("dod"), dict) else None
+    if dod is not None:
+        ok, err = validate_dod_spec(dod)
+        if not ok:
+            return f"dod 不合法：{err}"
+    return ""
+
+
 def _bind_or_create_goal(task_id: str, prompt: str, description: str, params: dict[str, Any]) -> tuple[str, str]:
     """在 Python 工具层强制落盘/绑定 Goal（不依赖 LLM 记得先调 goal_manage）。"""
     from src.core.goal_reconciler import _update_background_tasks_json
@@ -152,13 +171,19 @@ def _bind_or_create_goal(task_id: str, prompt: str, description: str, params: di
 
     goal_obj = store.get_goal(gid) or {}
     has_checks = bool((goal_obj.get("dod") or {}).get("checks"))
-    hint = ""
+    hint_parts: list[str] = []
     if not has_checks:
-        hint = (
+        hint_parts.append(
             f"\n💡 提示：已自动创建追踪目标 {gid}（无产物 DoD）。若这是交付型目标（报告/模型/数据），"
-            f"请补充 goal_manage(action='create', goal_id='{gid}', dod=...) 声明产物判据以启用交付闸门。"
+            f"请立即补充 goal_manage(action='create', goal_id='{gid}', deliverable=true, dod=...) 声明产物判据以启用交付闸门；"
+            "且严禁在会话内用 shell + sleep 轮询看护。"
         )
-    return gid, hint
+    if int(goal_obj.get("manual_cancel_count") or 0) >= 2:
+        hint_parts.append(
+            f"\n⚠️ 提醒：目标 {gid} 已多次出现手动取消执行器尝试（{goal_obj['manual_cancel_count']} 次），"
+            "请交由后台任务与 daemon 60s 对账器自动推进，勿再次取消执行器改为手动轮询。"
+        )
+    return gid, "".join(hint_parts)
 
 
 def run(params: dict[str, Any]) -> str:
@@ -168,16 +193,35 @@ def run(params: dict[str, Any]) -> str:
         return "[错误] prompt 不能为空"
     description = (params.get("description") or "").strip()
 
-    if params.get("deliverable") and not (isinstance(params.get("dod"), dict) and params["dod"].get("checks")):
+    from src.core.goals import DOD_USAGE_EXAMPLE, get_goal_store, validate_dod_spec
+
+    dod = params.get("dod")
+    if dod is not None:
+        dod_ok, dod_err = validate_dod_spec(dod)
+        if not dod_ok:
+            return f"[错误] dod 格式无效：{dod_err}\n{DOD_USAGE_EXAMPLE}"
+
+    if params.get("deliverable") and dod is None:
         raw_gid = (params.get("goal_id") or "").strip()
-        from src.core.goals import get_goal_store
         existing = get_goal_store().get_goal(raw_gid) if raw_gid else None
         if not existing or not (existing.get("dod") or {}).get("checks"):
-            return "[错误] deliverable=true 的交付型任务必须提供可机器检查的 dod.checks（或绑定已配置 dod 的 goal_id）"
+            return (
+                "[错误] deliverable=true 的交付型任务必须提供可机器检查的 dod.checks（或绑定已配置 dod 的 goal_id）。\n"
+                f"{DOD_USAGE_EXAMPLE}"
+            )
 
     session = current_session()
     if session is None or not hasattr(session, "submit_background"):
         return "[错误] 当前没有活跃的 Session，无法提交后台任务"
+
+    # 提交前预检：goal_id 不存在 / dod 不合法时直接拒绝，避免「任务已跑起来但没有 goal 保护」的孤儿任务
+    precheck_err = _precheck_goal_binding(params)
+    if precheck_err:
+        return (
+            f"[错误] 后台任务未提交：{precheck_err}\n"
+            f"正确流程：先 goal_manage(action='create', dod=...) 拿到 goal_id，"
+            f"再 background_submit(goal_id=..., deliverable=true)。"
+        )
 
     task_id = session.submit_background(prompt, description=description)
     goal_line = ""
@@ -185,7 +229,14 @@ def run(params: dict[str, Any]) -> str:
         gid, hint = _bind_or_create_goal(task_id, prompt, description, params)
         goal_line = f"Goal ID: {gid}（对账器已接管，异常中断将自动重提或告警）{hint}\n"
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[background_submit] 绑定 Goal 失败（不影响后台任务本身运行）: %s", exc)
+        # 绑定失败绝不能吞：任务已在跑但没有 goal 保护，必须显式报错并要求调用方处理
+        logger.error("[background_submit] 绑定 Goal 失败，任务 %s 处于无 goal 保护状态: %s", task_id, exc)
+        return (
+            f"[错误] 后台任务已提交（Task ID: {task_id}）但绑定 Goal 失败：{exc}\n"
+            f"该任务目前**没有 goal 保护**（对账器不会重提、不会走交付闸门）。\n"
+            f"请立即 /cancel {task_id}，然后改用显式流程："
+            f"goal_manage(action='create', dod=...) → background_submit(goal_id=...)。"
+        )
 
     label = description or prompt[:60] + ("..." if len(prompt) > 60 else "")
     return (

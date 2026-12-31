@@ -435,3 +435,267 @@ def test_scheduler_restores_overdue_delayed_task_after_restart(tmp_path: Path):
         assert "系统补触发" in fired_prompts[0]
     finally:
         sched.shutdown(wait=False)
+
+
+# ── 6. 工具层硬护栏：无 DoD 交付型目标被拒（含 deliverable=false 绕过拦截）──
+
+
+def test_goal_create_rejects_missing_or_invalid_dod_with_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from src.tools import background as background_tool
+    from src.tools.goal_tool import run_goal_manage
+
+    monkeypatch.setenv("LAMIX_GOALS_STORE", str(tmp_path / "goals.json"))
+
+    # 1) deliverable=true 且缺少 dod → 拒绝并给出正确写法示例
+    res1 = run_goal_manage({
+        "action": "create",
+        "title": "训练唤醒词模型",
+        "deliverable": True,
+    })
+    assert "[错误]" in res1
+    assert "正确写法示例" in res1
+    assert "file_exists" in res1
+
+    # 2) 省略 deliverable 且不给 dod → 拒绝
+    res2 = run_goal_manage({
+        "action": "create",
+        "title": "生成评测报告",
+    })
+    assert "[错误]" in res2
+    assert "正确写法示例" in res2
+
+    # 3) 用 deliverable=false 绕过长链路/交付型目标 DoD（复现真实事故 #1）→ 拒绝
+    res3 = run_goal_manage({
+        "action": "create",
+        "title": "FBank 全量训练与评测链路",
+        "deliverable": False,
+    })
+    assert "[错误]" in res3
+    assert "deliverable=false" in res3
+    assert "正确写法示例" in res3
+
+    # 4) 空壳 dod（checks 项缺 path）→ 拒绝
+    res4 = run_goal_manage({
+        "action": "create",
+        "title": "输出评测报告",
+        "deliverable": True,
+        "dod": {"mode": "all", "checks": [{"id": "empty_check", "type": "file_exists"}]},
+    })
+    assert "[错误]" in res4
+    assert "path" in res4
+
+    # 5) 合规 deliverable=true + 合法 dod.checks → 创建成功
+    target_html = tmp_path / "report.html"
+    res5 = run_goal_manage({
+        "action": "create",
+        "goal_id": "goal_valid_1",
+        "title": "输出评测报告",
+        "deliverable": True,
+        "dod": {
+            "mode": "all",
+            "checks": [{"id": "html", "type": "file_exists", "path": str(target_html), "min_bytes": 10}],
+        },
+    })
+    assert "✅ 目标已持久化: goal_valid_1" in res5
+
+    # 6) background_submit(deliverable=true) 缺少 dod → 拒绝并给出示例
+    res6 = background_tool.run({
+        "prompt": "跑完训练并出报告",
+        "deliverable": True,
+    })
+    assert "[错误]" in res6
+    assert "正确写法示例" in res6
+
+
+# ── 7. 工具层硬护栏：禁止 task_cancel 取消未完成 goal 的绑定执行器 & 反复取消告警 ──
+
+
+def test_task_cancel_guard_blocks_active_goal_executor_and_warns_on_repeats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import MagicMock
+
+    from src.core import tools as tool_registry
+    from src.core.goals import KIND_SCHEDULED, get_goal_store
+    from src.tools import task_scheduler_tool
+    from src.tools.goal_tool import install_task_cancel_guard, run_goal_manage
+
+    monkeypatch.setenv("LAMIX_GOALS_STORE", str(tmp_path / "goals.json"))
+    assert install_task_cancel_guard() is True
+
+    artifact = tmp_path / "train_done.json"
+    create_out = run_goal_manage({
+        "action": "create",
+        "goal_id": "goal_train_watch",
+        "title": "云端模型训练链路",
+        "deliverable": True,
+        "dod": {"mode": "all", "checks": [{"id": "done_json", "type": "file_exists", "path": str(artifact)}]},
+    })
+    assert "✅" in create_out
+
+    bind_out = run_goal_manage({
+        "action": "bind_task",
+        "goal_id": "goal_train_watch",
+        "task_id": "watch_train_cron",
+        "kind": KIND_SCHEDULED,
+    })
+    assert "✅" in bind_out
+
+    cancel_mock = MagicMock(return_value=True)
+    monkeypatch.setattr("src.core.task_scheduler.cancel", cancel_mock)
+
+    # 第 1 次：目标处于 running 未完成，task_cancel 必须被拦截，底层 scheduler.cancel 不得调用
+    out1 = tool_registry.dispatch("task_cancel", {"task_id": "watch_train_cron"})
+    assert "目标护栏拦截" in out1
+    assert "goal_train_watch" in out1
+    assert "goal_manage(action='cancel'" in out1
+    cancel_mock.assert_not_called()
+
+    # 第 2 次：通过 task_schedule(action='cancel') 再次尝试取消同一未完成目标的执行器 → 触发反复手动接管告警
+    out2 = task_scheduler_tool.run_dispatch({"action": "cancel", "task_id": "watch_train_cron"})
+    assert "目标护栏拦截" in out2
+    assert "反复手动接管告警" in out2
+    cancel_mock.assert_not_called()
+    assert get_goal_store().get_goal("goal_train_watch")["manual_cancel_count"] == 2
+
+    # 目标未完结前不能取消；一旦产物落盘并 complete -> done，task_cancel 立即放行
+    artifact.write_text('{"ok": true}', encoding="utf-8")
+    comp_out = run_goal_manage({"action": "complete", "goal_id": "goal_train_watch"})
+    assert "✅ 交付闸门通过" in comp_out
+
+    out3 = tool_registry.dispatch("task_cancel", {"task_id": "watch_train_cron"})
+    assert "✅ 已取消任务: watch_train_cron" in out3
+    cancel_mock.assert_called_once_with("watch_train_cron")
+
+    # 同样验证 goal_manage(action='cancel') 后放行 task_cancel
+    cancel_mock.reset_mock()
+    run_goal_manage({
+        "action": "create",
+        "goal_id": "goal_cancel_flow",
+        "title": "评测任务",
+        "deliverable": True,
+        "dod": {"mode": "all", "checks": [{"id": "out", "type": "file_exists", "path": str(tmp_path / "m.json")}]},
+    })
+    run_goal_manage({
+        "action": "bind_task",
+        "goal_id": "goal_cancel_flow",
+        "task_id": "watch_eval_cron",
+        "kind": KIND_SCHEDULED,
+    })
+    blocked_out = tool_registry.dispatch("task_cancel", {"task_id": "watch_eval_cron"})
+    assert "目标护栏拦截" in blocked_out
+    cancel_mock.assert_not_called()
+
+    run_goal_manage({"action": "cancel", "goal_id": "goal_cancel_flow", "note": "需求变更"})
+    allowed_out = tool_registry.dispatch("task_cancel", {"task_id": "watch_eval_cron"})
+    assert "✅ 已取消任务: watch_eval_cron" in allowed_out
+    cancel_mock.assert_called_once_with("watch_eval_cron")
+
+
+# ── 8. 对账器：执行器被手动取消或定时看护消失时绝不停止盯护，继续自动重提 ──
+
+
+def test_reconciler_keeps_tracking_and_resubmits_after_executor_cancelled(tmp_path: Path):
+    from src.core.goals import ATTEMPT_CANCELLED, KIND_SCHEDULED
+
+    store = GoalStore(tmp_path / "goals.json")
+    prober = FakeProber()
+    dispatcher = FakeDispatcher(prober)
+    notifier = FakeNotifier()
+    reconciler = GoalReconciler(store=store, prober=prober, dispatcher=dispatcher, notifier=notifier)
+
+    t0 = datetime(2026, 12, 31, 10, 0, 0, tzinfo=TZ)
+    ckpt = tmp_path / "model.onnx"
+    store.create_goal(
+        title="长链路训练目标",
+        goal_id="goal_cancel_survive",
+        dod={"mode": "all", "checks": [{"id": "ckpt", "type": "file_exists", "path": str(ckpt)}]},
+        deliverable=True,
+        policy={"max_retries": 3, "max_same_reason_retries": 2, "base_backoff_sec": 60, "max_backoff_sec": 900},
+        now=t0,
+    )
+    store.bind_task("goal_cancel_survive", task_id="bg_run_1", now=t0)
+
+    # 第 1 次执行器被手动取消（CANCELED）→ 绝不直接转 blocked，必须排入自动重提
+    prober.set_state("bg_run_1", ATTEMPT_CANCELLED, reason="Workflow execution canceled")
+    a1 = reconciler.reconcile_goal("goal_cancel_survive", now=t0 + timedelta(seconds=10))
+    assert a1.action == "schedule_retry"
+    assert a1.new_status == GOAL_RETRYING
+
+    a2 = reconciler.reconcile_goal("goal_cancel_survive", now=t0 + timedelta(seconds=75))
+    assert a2.action == "resubmit"
+    assert a2.new_status == GOAL_RUNNING
+    assert "严禁手写 shell + sleep" in dispatcher.calls[0]["prompt"]
+    assert "此前被取消过" in dispatcher.calls[0]["prompt"]
+
+    # 第 2 次重提的执行器又被取消 → 仍受 max_retries=3 保护继续重提，不因 max_same_reason_retries=2 早停
+    prober.set_state(a2.task_id, ATTEMPT_CANCELLED, reason="Workflow execution canceled")
+    a3 = reconciler.reconcile_goal("goal_cancel_survive", now=t0 + timedelta(seconds=120))
+    assert a3.action == "schedule_retry"
+    assert a3.new_status == GOAL_RETRYING
+
+    a4 = reconciler.reconcile_goal("goal_cancel_survive", now=t0 + timedelta(seconds=245))
+    assert a4.action == "resubmit"
+    assert a4.new_status == GOAL_RUNNING
+    assert len(dispatcher.calls) == 2
+
+    # 额外验证：显式创建的非 DoD 目标若绑定定时看护任务消失，绝不误判为 GOAL_DONE
+    store.create_goal(
+        title="老格式巡检目标",
+        goal_id="goal_legacy_sched",
+        deliverable=False,
+        auto_created=False,
+        now=t0,
+    )
+    store.bind_task("goal_legacy_sched", task_id="cron_watch_1", kind=KIND_SCHEDULED, now=t0)
+    prober.set_state("cron_watch_1", ATTEMPT_COMPLETED, reason="scheduled_task_finished")
+    a_sched = reconciler.reconcile_goal("goal_legacy_sched", now=t0 + timedelta(seconds=30))
+    assert a_sched.new_status == GOAL_RETRYING
+    assert store.get_goal("goal_legacy_sched")["status"] != GOAL_DONE
+
+
+# ── 9. Prompt 契约硬规则检查 ──────────────────────────────────────────────────
+
+
+def test_action_guidance_contains_hard_goal_driven_rules():
+    from src.core.prompt_builder import ACTION_GUIDANCE
+
+    assert "shell + sleep" in ACTION_GUIDANCE
+    assert "task_cancel" in ACTION_GUIDANCE
+    assert "deliverable=true" in ACTION_GUIDANCE
+    assert "deliverable=false" in ACTION_GUIDANCE
+    assert "请示授权" in ACTION_GUIDANCE
+
+
+# ── codex 审查后补的回归测试（2026-12-31）──────────────────────────────────────
+def test_validate_dod_rejects_bad_mode_and_non_string_argv():
+    """dod.mode 只能是 all/any；probe_cmd.argv 元素必须是非空字符串（空壳 dod 不能假通过）。"""
+    from src.core.goals import validate_dod_spec
+
+    ok, err = validate_dod_spec({"mode": "sometimes", "checks": [{"type": "file_exists", "path": "/x"}]})
+    assert not ok and "mode" in err, err
+
+    ok, err = validate_dod_spec({"checks": [{"type": "probe_cmd", "argv": ["echo", 123]}]})
+    assert not ok and "argv" in err, err
+
+    ok, err = validate_dod_spec({"checks": [{"type": "probe_cmd", "argv": ["echo", "  "]}]})
+    assert not ok and "argv" in err, err
+
+    # 合法形态仍要通过（不能误伤）
+    ok, err = validate_dod_spec({"mode": "any", "checks": [{"type": "probe_cmd", "argv": ["echo", "ok"]}]})
+    assert ok, err
+    ok, err = validate_dod_spec({"checks": [{"type": "file_exists", "path": "/x"}]})
+    assert ok, err
+
+
+def test_background_precheck_blocks_bad_goal_before_submit():
+    """提交前预检：goal_id 不存在 / dod 不合法时必须拦下，不能先提交任务再发现绑不上。"""
+    from src.tools.background import _precheck_goal_binding
+
+    assert _precheck_goal_binding({"goal_id": "goal_definitely_not_exist"}) != ""
+    assert _precheck_goal_binding({"dod": {"checks": []}}) != ""
+    assert _precheck_goal_binding({"dod": {"mode": "nope", "checks": [{"type": "file_exists", "path": "/x"}]}}) != ""
+    # 不传 goal_id / dod 时不应拦（系统会自动建 goal）
+    assert _precheck_goal_binding({}) == ""

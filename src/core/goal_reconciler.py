@@ -484,8 +484,14 @@ def build_narrow_retry_prompt(
         "  - 先检查磁盘已有文件与在跑进程，避免对外部系统产生重复副作用；",
         "  - shell 输出一律 head/tail 关键行（≤40 行），中间结论每步落盘；",
         "  - 若需启动 >5 分钟的训练/拉取长进程，用 nohup 脱离终端并调 goal_manage(action='bind_task', kind='shell', ...) 登记 PID 与日志；",
+        "  - 严禁手写 shell + sleep 循环轮询、严禁 task_cancel 取消绑定在本目标上的执行器；",
+        "  - 遇可恢复故障（如重启实例/重试失败步骤）按策略自动执行，禁止中途停下来向用户请示授权；",
         "  - 严禁把未完成项标成『未完成/TBD』交差——交付闸门会机器校验上述全部 DoD。",
     ])
+    if int(goal.get("manual_cancel_count") or 0) > 0 or "cancel" in (last_reason or "").lower():
+        parts.append(
+            "  - ⚠️ 特别警示：该目标的执行器此前被取消过；严禁再次取消执行器或改为手动轮询，请保持由对账器托管直至 DoD 全部通过。"
+        )
     if goal.get("delivery_prompt") and not goal.get("prerequisite_dod"):
         parts.extend(["", f"5. 产物齐备后的交付要求：{goal['delivery_prompt']}"])
     return "\n".join(parts)
@@ -549,17 +555,33 @@ class GoalReconciler:
         running_before = [a for a in attempts if a.get("status") == ATTEMPT_RUNNING]
         still_running: list[dict[str, Any]] = []
         newly_ended: list[dict[str, Any]] = []
+        cancelled_task_ids = {
+            str(ev.get("task_id") or "")
+            for ev in (goal.get("cancel_events") or [])
+            if ev.get("task_id")
+        }
 
         for att in running_before:
             probe = self.prober.probe(att, cur_now)
             if probe.status == ATTEMPT_RUNNING:
                 still_running.append(att)
             else:
-                att["status"] = probe.status
-                att["closed_at"] = probe.closed_at or ts
-                if probe.reason:
-                    att["reason"] = probe.reason
-                    att["reason_signature"] = normalize_failure_reason(probe.reason)
+                # 若定时看护任务被手动取消后从调度器消失，识别为 executor_manually_cancelled 而非正常完成
+                if (
+                    probe.status == ATTEMPT_COMPLETED
+                    and att.get("kind") == KIND_SCHEDULED
+                    and str(att.get("task_id") or "") in cancelled_task_ids
+                ):
+                    att["status"] = ATTEMPT_CANCELLED
+                    att["closed_at"] = probe.closed_at or ts
+                    att["reason"] = "scheduled_executor_manually_cancelled"
+                    att["reason_signature"] = normalize_failure_reason(att["reason"])
+                else:
+                    att["status"] = probe.status
+                    att["closed_at"] = probe.closed_at or ts
+                    if probe.reason:
+                        att["reason"] = probe.reason
+                        att["reason_signature"] = normalize_failure_reason(probe.reason)
                 newly_ended.append(att)
 
         # Step 2: 机器检查 DoD 落盘状态（即使处于 blocked，若后台脱离进程补齐了产物也能自动解锁完成！）
@@ -567,13 +589,18 @@ class GoalReconciler:
         has_dod_checks = bool(dod.get("checks"))
         dod_result = evaluate_dod(dod, goal_created_at=goal.get("created_at"))
 
-        # 特殊情形：自动创建的非交付型追踪目标（未声明 dod.checks），以绑定任务全部 COMPLETED 为完成判据
+        # 特殊情形：仅限 background_submit 自动创建的非交付型单次追踪目标（auto_created=True 且非定时看护任务），
+        # 未声明 dod.checks 时才以绑定任务 COMPLETED 为完成判据；显式创建的目标或定时看护任务消失绝不自动标 done
         implicit_done = (
             not has_dod_checks
             and not goal.get("deliverable")
+            and bool(goal.get("auto_created"))
             and bool(attempts)
             and not still_running
-            and all(a.get("status") == ATTEMPT_COMPLETED for a in attempts[-1:])
+            and all(
+                a.get("status") == ATTEMPT_COMPLETED and a.get("kind") != KIND_SCHEDULED
+                for a in attempts[-1:]
+            )
         )
 
         if (has_dod_checks and dod_result.passed) or implicit_done:
@@ -609,11 +636,16 @@ class GoalReconciler:
                 )
             return ReconcileAction(goal_id, "noop", "still blocked", GOAL_BLOCKED)
 
-        # Step 3: 任务返回 COMPLETED 但 DoD 仍未通过 → 交付闸门拦截！改判为 completed_without_dod
+        # Step 3: 任务返回 COMPLETED 但 DoD 仍未通过（或非隐式完成目标的定时看护任务消失）→ 交付闸门拦截！
         for att in newly_ended:
             if att.get("status") == ATTEMPT_COMPLETED:
-                unmet_key = ",".join(sorted(dod_result.unmet_ids)) or "deliverable_dod_missing"
-                reason = f"workflow_completed_but_dod_unmet: {unmet_key} ({dod_result.summary})"
+                if has_dod_checks:
+                    unmet_key = ",".join(sorted(dod_result.unmet_ids)) or "deliverable_dod_missing"
+                    reason = f"workflow_completed_but_dod_unmet: {unmet_key} ({dod_result.summary})"
+                elif att.get("kind") == KIND_SCHEDULED:
+                    reason = "scheduled_task_expired_dod_unmet: scheduled executor disappeared before goal completion"
+                else:
+                    reason = "workflow_completed_but_dod_unmet: deliverable_dod_missing"
                 att["status"] = ATTEMPT_COMPLETED_WITHOUT_DOD
                 att["reason"] = reason
                 att["reason_signature"] = normalize_failure_reason(reason)
@@ -711,8 +743,10 @@ class GoalReconciler:
                 blocker = f"命中不可自动重试错误 ({last_sig}): {last_reason}"
                 return self._escalate_blocked(goal_id, attempts, dod_result, blocker, cur_now, last_reason, last_sig)
 
+            # 执行器被手动取消（executor:cancelled）不触发连续同因早停：只要目标本身未取消/未完成，
+            # 对账器必须继续盯护并按 max_retries 上限自动重提，防止调用方手动关掉执行器导致目标失管。
             same_count = consecutive_same_failures(attempts, last_sig)
-            if same_count >= max_same:
+            if last_sig != "executor:cancelled" and same_count >= max_same:
                 blocker = f"同一原因连续失败 {same_count} 次 ({last_sig}): {last_reason}"
                 return self._escalate_blocked(goal_id, attempts, dod_result, blocker, cur_now, last_reason, last_sig)
 

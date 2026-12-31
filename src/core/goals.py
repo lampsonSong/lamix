@@ -70,12 +70,80 @@ DEAD_ATTEMPT_STATES = frozenset({
 })
 
 # 不可自动重试的失败签名（命中 1 次即转 blocked 并升级给伙伴）
+# 注意：执行器被取消（executor:cancelled）不在此列——只要目标本身未取消/未完成，对账器必须继续盯护并重提。
 NON_RETRYABLE_SIGNATURES = frozenset({
-    "user:cancelled",
     "auth:fatal",
     "env:permission_denied",
     "env:disk_full",
 })
+
+SUPPORTED_DOD_CHECK_TYPES = frozenset({
+    "file_exists",
+    "glob_count",
+    "text_match",
+    "json_assertion",
+    "probe_cmd",
+})
+
+DOD_USAGE_EXAMPLE = (
+    "正确写法示例：\n"
+    'goal_manage(action="create", title="训练唤醒词模型并出评测报告", deliverable=true, dod={\n'
+    '  "mode": "all",\n'
+    '  "checks": [\n'
+    '    {"id": "artifact", "type": "file_exists", "path": "/abs/path/to/output.onnx", "min_bytes": 100},\n'
+    '    {"id": "metrics", "type": "json_assertion", "path": "/abs/path/to/metrics.json",\n'
+    '     "rules": [{"key_path": "status", "op": "==", "value": "done"}]}\n'
+    "  ]\n"
+    "})\n"
+    "支持的 check type: file_exists（需 path）/ text_match（需 path）/ json_assertion（需 path）/ "
+    "glob_count（需 pattern）/ probe_cmd（需 argv 列表）。"
+)
+
+_DELIVERABLE_SIGNAL_RE = re.compile(
+    r"(训练|模型|报告|评测|评估|拉数据|拉取|数据集|产出|交付|导出|对比|部署|构建|编译|回归|实验|脚本|链路|"
+    r"微调|推理|量化|汇总|报表|pipeline|train|eval|report|model|dataset|benchmark|deploy|build|"
+    r"\.onnx|\.pt|\.ckpt|\.html|\.json|\.csv|\.parquet|\.pdf)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_deliverable_goal(title: str = "", objective: str = "") -> bool:
+    """判断标题/目标描述是否具有明显的交付物或长链路任务特征（防止通过 deliverable=false 绕过 DoD）。"""
+    text = f"{title or ''}\n{objective or ''}"
+    return bool(_DELIVERABLE_SIGNAL_RE.search(text))
+
+
+def validate_dod_spec(dod: Any) -> tuple[bool, str]:
+    """校验 dod 结构与 checks 必填字段，防止空壳 dod 绕过机器校验。"""
+    if not isinstance(dod, dict):
+        return False, "dod 必须为对象（dict），且包含非空 checks 列表"
+    mode = str(dod.get("mode") or "all").strip().lower()
+    if mode not in ("all", "any"):
+        return False, f"dod.mode 只能是 'all' 或 'any'，当前为 {mode!r}"
+    checks = dod.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False, "dod.checks 必须为至少包含 1 条校验项的非空列表"
+    for idx, chk in enumerate(checks):
+        if not isinstance(chk, dict):
+            return False, f"dod.checks[{idx}] 必须为对象（dict）"
+        ctype = str(chk.get("type") or "file_exists").strip()
+        if ctype not in SUPPORTED_DOD_CHECK_TYPES:
+            return False, f"dod.checks[{idx}] 使用了不支持的 type={ctype!r}"
+        if ctype in ("file_exists", "text_match", "json_assertion"):
+            if not str(chk.get("path") or "").strip():
+                return False, f"dod.checks[{idx}] (type={ctype}) 缺少非空 'path'"
+        elif ctype == "glob_count":
+            if not str(chk.get("pattern") or "").strip():
+                return False, f"dod.checks[{idx}] (type=glob_count) 缺少非空 'pattern'"
+        elif ctype == "probe_cmd":
+            argv = chk.get("argv")
+            if not isinstance(argv, list) or not argv:
+                return False, f"dod.checks[{idx}] (type=probe_cmd) 缺少非空 'argv' 列表"
+            bad = [x for x in argv if not isinstance(x, str) or not x.strip()]
+            if bad:
+                return False, (f"dod.checks[{idx}] (type=probe_cmd) 的 argv 元素必须是非空字符串，"
+                               f"非法元素：{bad[:3]!r}")
+    return True, ""
 
 DEFAULT_POLICY: dict[str, int] = {
     "max_retries": 3,
@@ -128,7 +196,7 @@ def normalize_failure_reason(reason: str | None) -> str:
     if "reached max_steps" in low:
         return "workflow:max_steps_reached"
     if "cancelled" in low or "canceled" in low:
-        return "user:cancelled"
+        return "executor:cancelled"
     if "permissionerror" in low or "permission denied" in low or "operation not permitted" in low:
         return "env:permission_denied"
     if "no space left on device" in low:
@@ -557,6 +625,8 @@ class GoalStore:
                 "last_failure_reason": None,
                 "last_failure_signature": None,
                 "last_dod_result": None,
+                "manual_cancel_count": 0,
+                "cancel_events": [],
                 "attempts": [],
                 "created_at": ts,
                 "updated_at": ts,
@@ -637,6 +707,61 @@ class GoalStore:
             goals = [g for g in goals if g.get("status") not in TERMINAL_GOAL_STATES]
         goals.sort(key=lambda g: g.get("created_at") or "", reverse=True)
         return goals
+
+    def find_active_goals_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        """查找所有尚未完结（非 done/cancelled）且绑定了该 task_id 的目标。"""
+        tid = (task_id or "").strip()
+        if not tid:
+            return []
+        try:
+            if not self._path.exists():
+                return []
+        except OSError:
+            return []
+        matched: list[dict[str, Any]] = []
+        try:
+            with self._locked():
+                goals_map = self._read_unlocked()["goals"]
+        except OSError:
+            goals_map = self._read_unlocked()["goals"]
+        for g in goals_map.values():
+            if g.get("status") in TERMINAL_GOAL_STATES:
+                continue
+            attempts = g.get("attempts") or []
+            if any(str(a.get("task_id") or "") == tid for a in attempts):
+                matched.append(g)
+        matched.sort(key=lambda g: g.get("updated_at") or "", reverse=True)
+        return matched
+
+    def record_cancel_attempt(
+        self,
+        goal_id: str,
+        task_id: str,
+        *,
+        blocked: bool = True,
+        note: str = "",
+        now: datetime | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """记录对未完成目标绑定执行器的手动取消尝试，用于识别「反复取消后手动轮询」模式。"""
+        ts = now_iso(now)
+        with self._locked():
+            data = self._read_unlocked()
+            goal = data["goals"].get(goal_id)
+            if goal is None:
+                return 0, None
+            count = int(goal.get("manual_cancel_count") or 0) + 1
+            goal["manual_cancel_count"] = count
+            events = list(goal.get("cancel_events") or [])
+            events.append({
+                "task_id": task_id,
+                "at": ts,
+                "blocked": bool(blocked),
+                "note": (note or "")[:200],
+            })
+            goal["cancel_events"] = events[-20:]
+            goal["updated_at"] = ts
+            self._write_unlocked(data)
+            return count, goal
 
     def update_goal(self, goal_id: str, mutator, now: datetime | None = None) -> dict[str, Any] | None:
         """在跨进程锁内对单个 goal 执行原地修改函数 mutator(goal_dict)。"""
